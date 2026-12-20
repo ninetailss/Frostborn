@@ -16,7 +16,7 @@ import { Input } from "../../../components/ui/Form";
 import { useToast } from "../../../components/ui/Toast";
 import { useResource } from "../../../hooks/useResource";
 import { onGameLog, onGameState } from "../../../lib/events";
-import { cn, formatDate } from "../../../lib/format";
+import { cn, crashCategoryLabel, formatDate } from "../../../lib/format";
 import { api } from "../../../lib/ipc";
 import type {
   CrashAnalysis,
@@ -370,7 +370,7 @@ export function CrashAnalysisCard({ analysis }: { analysis: CrashAnalysis }) {
         description={analysis.summary}
         action={
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone="danger">{analysis.category}</Badge>
+            <Badge tone="danger">{crashCategoryLabel(analysis.category)}</Badge>
             {analysis.exitCode !== null ? (
               <Badge tone="neutral">Код выхода: {analysis.exitCode}</Badge>
             ) : null}

@@ -39,6 +39,23 @@ export function sourceLabel(kind: SourceKind): string {
   }
 }
 
+export function crashCategoryLabel(category: string): string {
+  switch (category) {
+    case "OUT_OF_MEMORY":
+      return "Нехватка памяти";
+    case "JAVA_INCOMPATIBLE":
+      return "Неподходящая Java";
+    case "MOD_CONFLICT":
+      return "Конфликт модов";
+    case "MOD_DEPENDENCY":
+      return "Не хватает зависимости";
+    case "UNKNOWN":
+      return "Причина не определена";
+    default:
+      return category;
+  }
+}
+
 export function backupTriggerLabel(trigger: BackupTrigger): string {
   switch (trigger) {
     case "manual":

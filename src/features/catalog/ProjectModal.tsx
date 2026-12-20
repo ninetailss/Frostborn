@@ -74,12 +74,14 @@ function versionChannelLabel(kind: string): string {
 export function ProjectModal({
   project,
   targetInstance,
+  hasInstances,
   onClose,
   onInstalled,
   onModpackInstalled,
 }: {
   project: CatalogProjectRef | null;
   targetInstance: InstanceDetail | null;
+  hasInstances: boolean;
   onClose: () => void;
   onInstalled: () => void;
   onModpackInstalled: (instance: InstanceDetail) => void;
@@ -283,7 +285,9 @@ export function ProjectModal({
               ? "Установить"
               : targetInstance
                 ? `Установить в «${targetInstance.name}»`
-                : "Выберите сборку в каталоге"}
+                : hasInstances
+                  ? "Выберите сборку в каталоге"
+                  : "Нет сборок"}
           </Button>
         </>
       }
@@ -344,7 +348,11 @@ export function ProjectModal({
         ) : !targetInstance ? (
           <div className="flex items-start gap-2.5 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-warning">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
-            <span>Целевая сборка не выбрана. Выберите сборку в панели каталога, чтобы установить контент.</span>
+            <span>
+              {hasInstances
+                ? "Целевая сборка не выбрана. Выберите сборку в панели каталога, чтобы установить контент."
+                : "Сначала создайте сборку на экране «Сборки» — тогда контент можно будет установить."}
+            </span>
           </div>
         ) : targetInstance.running ? (
           <div className="flex items-start gap-2.5 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-warning">

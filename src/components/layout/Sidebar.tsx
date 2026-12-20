@@ -22,7 +22,7 @@ interface NavItem {
 const PRIMARY_NAV: NavItem[] = [
   { to: "/instances", label: "Сборки", icon: Boxes },
   { to: "/catalog", label: "Каталог", icon: Compass },
-  { to: "/p2p", label: "P2P-раздача", icon: RadioTower },
+  { to: "/p2p", label: "Раздача сборки", icon: RadioTower },
   { to: "/accounts", label: "Аккаунты", icon: Users },
 ];
 

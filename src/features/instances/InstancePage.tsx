@@ -20,7 +20,9 @@ import { ConfirmDialog } from "../../components/ui/ConfirmDialog";
 import { Badge, ErrorState, Skeleton } from "../../components/ui/Feedback";
 import { Field, Input } from "../../components/ui/Form";
 import { Tabs, type TabItem } from "../../components/ui/Tabs";
+import { TaskProgressView } from "../../components/ui/TaskProgressView";
 import { useToast } from "../../components/ui/Toast";
+import { useTaskProgress } from "../../context/TaskProgressContext";
 import { useDataChanged } from "../../hooks/useDataChanged";
 import { useResource } from "../../hooks/useResource";
 import { useShellActions } from "../../hooks/useShellActions";
@@ -53,6 +55,7 @@ export function InstancePage() {
   const { instanceId = "" } = useParams<{ instanceId: string }>();
   const navigate = useNavigate();
   const { push } = useToast();
+  const { latest } = useTaskProgress();
   const { openFolderSafe } = useShellActions();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -219,6 +222,13 @@ export function InstancePage() {
     dto.loader.kind === "vanilla"
       ? loaderLabel(dto.loader.kind)
       : `${loaderLabel(dto.loader.kind)} ${dto.loader.version ?? ""}`.trim();
+  const launchProgress =
+    launching &&
+    latest &&
+    latest.kind === "launch" &&
+    !["done", "error", "cancelled"].includes(latest.stage)
+      ? latest
+      : null;
 
   return (
     <div>
@@ -326,6 +336,8 @@ export function InstancePage() {
           className="mb-5"
         />
       ) : null}
+
+      {launchProgress ? <TaskProgressView task={launchProgress} className="mb-5" /> : null}
 
       <Tabs tabs={TABS} value={activeTab} onChange={setTab} ariaLabel="Разделы сборки" className="mb-5" />
 

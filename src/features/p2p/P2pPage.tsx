@@ -430,7 +430,7 @@ export function P2pPage() {
   return (
     <div>
       <PageHeader
-        title="P2P-раздача"
+        title="Раздача сборки"
         description="Передайте сборку другу напрямую: он получит копию модов, настроек и ресурспаков по коду или ссылке."
       />
 
@@ -702,7 +702,7 @@ export function P2pPage() {
               </p>
             ) : (
               <p className="text-xs leading-relaxed text-frost-muted/80">
-                Канал подключения выбирается автоматически. Если прямой доступ недоступен, раздача
+                Способ подключения выбирается автоматически. Если прямой доступ недоступен, раздача
                 пойдёт через интернет.
               </p>
             )}
@@ -782,7 +782,7 @@ export function P2pPage() {
             {previewing ? (
               <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-5 text-sm text-frost-muted">
                 <Loader2 className="h-4 w-4 animate-spin text-sky-300" aria-hidden="true" />
-                Подключение к хосту и проверка сборки…
+                Подключение к другу и проверка сборки…
               </div>
             ) : joinResult ? (
               <div className="space-y-3 rounded-xl border border-frost-success/25 bg-frost-success/[0.05] p-4">

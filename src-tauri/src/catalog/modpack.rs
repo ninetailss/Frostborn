@@ -777,10 +777,10 @@ async fn install_modpack_version(
     reporter.set_stage("downloading", Some("Скачивание модпака…"));
     let download_result = download_jobs(&state.http, reporter, vec![job], 1).await;
     let install_result = match download_result {
-        Ok(_) => {
-            reporter.check_cancelled()?;
-            import_modpack_from_path(state, &temp_path, name_override, reporter).await
-        }
+        Ok(_) => match reporter.check_cancelled() {
+            Ok(()) => import_modpack_from_path(state, &temp_path, name_override, reporter).await,
+            Err(err) => Err(err),
+        },
         Err(err) => Err(err),
     };
     let _ = tokio::fs::remove_file(&temp_path).await;

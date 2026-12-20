@@ -1,9 +1,11 @@
 import { useState, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   Check,
   Globe2,
   KeyRound,
   RefreshCw,
+  Settings2,
   Trash2,
   UserPlus,
   UserRound,
@@ -42,8 +44,11 @@ import { MicrosoftLoginModal } from "./MicrosoftLoginModal";
 
 export function AccountsPage() {
   const { push } = useToast();
+  const navigate = useNavigate();
   const resource = useResource<AccountsView>(() => api.listAccounts(), []);
+  const configResource = useResource(() => api.getConfig(), []);
   useDataChanged(["accounts"], resource.reload);
+  useDataChanged(["config"], configResource.reload);
 
   const [offlineOpen, setOfflineOpen] = useState(false);
   const [activeBusyId, setActiveBusyId] = useState<string | null>(null);
@@ -57,6 +62,12 @@ export function AccountsPage() {
 
   const accounts = resource.data?.accounts ?? [];
   const activeAccount = findActiveAccount(resource.data);
+  const config = configResource.data;
+  const microsoftNeedsSetup =
+    config !== null && config.microsoftClientId.trim().length === 0;
+  const elybyNeedsSetup =
+    config !== null &&
+    (config.elybyClientId.trim().length === 0 || !config.elybyClientSecretSet);
 
   const handleMakeActive = async (account: AccountSummary) => {
     if (account.active || activeBusyId || removing) return;
@@ -393,26 +404,68 @@ export function AccountsPage() {
               <ProviderCard
                 icon={KeyRound}
                 title="Microsoft"
-                description="Вход через аккаунт Microsoft. Работает на официальных серверах Minecraft."
-                badge={<Badge tone="accent">Онлайн</Badge>}
-                buttonLabel="Войти"
-                buttonAriaLabel="Войти через Microsoft"
+                description={
+                  microsoftNeedsSetup
+                    ? "Вход не настроен: укажите Microsoft client ID в Общих настройках."
+                    : "Вход через аккаунт Microsoft. Работает на официальных серверах Minecraft."
+                }
+                badge={
+                  microsoftNeedsSetup ? (
+                    <Badge tone="warning">Не настроено</Badge>
+                  ) : (
+                    <Badge tone="accent">Онлайн</Badge>
+                  )
+                }
+                buttonLabel={microsoftNeedsSetup ? "Настроить" : "Войти"}
+                buttonIcon={microsoftNeedsSetup ? Settings2 : undefined}
+                buttonAriaLabel={
+                  microsoftNeedsSetup ? "Открыть настройки входа Microsoft" : "Войти через Microsoft"
+                }
                 loading={providerBusy === "microsoft"}
                 disabled={providerBusy !== null}
-                buttonTitle="Войти через Microsoft"
-                onClick={() => void startMicrosoftLogin()}
+                buttonTitle={
+                  microsoftNeedsSetup
+                    ? "Указать Microsoft client ID в Общих настройках"
+                    : "Войти через Microsoft"
+                }
+                onClick={
+                  microsoftNeedsSetup
+                    ? () => navigate("/settings")
+                    : () => void startMicrosoftLogin()
+                }
               />
               <ProviderCard
                 icon={Globe2}
                 title="Ely.by"
-                description="Вход через аккаунт Ely.by в браузере."
-                badge={<Badge tone="accent">Онлайн</Badge>}
-                buttonLabel="Войти"
-                buttonAriaLabel="Войти через Ely.by"
+                description={
+                  elybyNeedsSetup
+                    ? "Вход не настроен: укажите Client ID и Secret приложения Ely.by в Общих настройках."
+                    : "Вход через аккаунт Ely.by в браузере."
+                }
+                badge={
+                  elybyNeedsSetup ? (
+                    <Badge tone="warning">Не настроено</Badge>
+                  ) : (
+                    <Badge tone="accent">Онлайн</Badge>
+                  )
+                }
+                buttonLabel={elybyNeedsSetup ? "Настроить" : "Войти"}
+                buttonIcon={elybyNeedsSetup ? Settings2 : undefined}
+                buttonAriaLabel={
+                  elybyNeedsSetup ? "Открыть настройки входа Ely.by" : "Войти через Ely.by"
+                }
                 loading={providerBusy === "elyby"}
                 disabled={providerBusy !== null}
-                buttonTitle="Войти через Ely.by"
-                onClick={() => void startElybyLogin()}
+                buttonTitle={
+                  elybyNeedsSetup
+                    ? "Указать Client ID и Secret Ely.by в Общих настройках"
+                    : "Войти через Ely.by"
+                }
+                onClick={
+                  elybyNeedsSetup
+                    ? () => navigate("/settings")
+                    : () => void startElybyLogin()
+                }
               />
               <ProviderCard
                 icon={UserRound}

@@ -116,6 +116,7 @@ impl AppPaths {
         if legacy.join("instance.json").is_file() {
             return Ok(legacy);
         }
+        let mut dirs: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.instances_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -123,19 +124,34 @@ impl AppPaths {
                     continue;
                 }
                 let path = entry.path();
-                if !path.is_dir() {
-                    continue;
+                if path.is_dir() {
+                    dirs.push(path);
                 }
-                let json_path = path.join("instance.json");
-                let Ok(bytes) = fs::read(&json_path) else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                    continue;
-                };
-                if value.get("id").and_then(|value| value.as_str()) == Some(canonical.as_str()) {
-                    return Ok(path);
-                }
+            }
+        }
+        let suffix = format!("({})", &uuid.simple().to_string()[..8]);
+        // Сначала проверяем каталоги с ожидаемым коротким суффиксом, затем остальные.
+        let ordered = dirs
+            .iter()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(&suffix))
+            })
+            .chain(dirs.iter().filter(|path| {
+                !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(&suffix))
+            }));
+        for path in ordered {
+            let json_path = path.join("instance.json");
+            let Ok(bytes) = fs::read(&json_path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            if value.get("id").and_then(|value| value.as_str()) == Some(canonical.as_str()) {
+                return Ok(path.clone());
             }
         }
         // Каталог ещё не создан (или данные повреждены): возвращаем канонический путь,

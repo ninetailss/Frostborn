@@ -1,14 +1,28 @@
+import { lazy } from "react";
 import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
 
 import { AppShell } from "./components/layout/AppShell";
 import { ToastProvider } from "./components/ui/Toast";
 import { TaskProgressProvider } from "./context/TaskProgressContext";
-import { AccountsPage } from "./features/accounts/AccountsPage";
-import { CatalogPage } from "./features/catalog/CatalogPage";
-import { InstancePage } from "./features/instances/InstancePage";
-import { InstancesPage } from "./features/instances/InstancesPage";
-import { P2pPage } from "./features/p2p/P2pPage";
-import { SettingsPage } from "./features/settings/SettingsPage";
+
+const InstancesPage = lazy(() =>
+  import("./features/instances/InstancesPage").then((module) => ({ default: module.InstancesPage })),
+);
+const InstancePage = lazy(() =>
+  import("./features/instances/InstancePage").then((module) => ({ default: module.InstancePage })),
+);
+const CatalogPage = lazy(() =>
+  import("./features/catalog/CatalogPage").then((module) => ({ default: module.CatalogPage })),
+);
+const P2pPage = lazy(() =>
+  import("./features/p2p/P2pPage").then((module) => ({ default: module.P2pPage })),
+);
+const AccountsPage = lazy(() =>
+  import("./features/accounts/AccountsPage").then((module) => ({ default: module.AccountsPage })),
+);
+const SettingsPage = lazy(() =>
+  import("./features/settings/SettingsPage").then((module) => ({ default: module.SettingsPage })),
+);
 
 export default function App() {
   return (

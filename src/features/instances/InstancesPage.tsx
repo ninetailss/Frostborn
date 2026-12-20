@@ -392,7 +392,7 @@ const InstanceCard = memo(function InstanceCard({
       : `${loaderLabel(instance.loader.kind)} ${instance.loader.version ?? ""}`.trim();
 
   return (
-    <Card className="group flex flex-col p-5 transition-colors duration-150 hover:border-sky-400/30">
+    <Card className="group flex flex-col p-5 transition-[border-color,transform] duration-150 ease-out hover:-translate-y-px hover:border-sky-400/30">
       <div className="flex items-start gap-3.5">
         <div
           className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-slate-800/80 bg-frost-bg/50 text-lg font-semibold text-sky-300"

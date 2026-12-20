@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -428,8 +430,21 @@ pub fn validate_instance(instance: &Instance) -> Result<(), AppError> {
 // Сервисы
 // ---------------------------------------------------------------------------
 
-fn detail_from_instance(paths: &AppPaths, instance: Instance, running: bool) -> Result<InstanceDetailDto, AppError> {
+fn detail_from_instance(
+    paths: &AppPaths,
+    instance: Instance,
+    running: bool,
+) -> Result<InstanceDetailDto, AppError> {
     let instance_dir = paths.instance_dir(&instance.id)?;
+    detail_from_instance_in_dir(paths, instance, instance_dir, running)
+}
+
+fn detail_from_instance_in_dir(
+    paths: &AppPaths,
+    instance: Instance,
+    instance_dir: PathBuf,
+    running: bool,
+) -> Result<InstanceDetailDto, AppError> {
     let game_dir = instance_dir.join(".minecraft");
     let path_dto = InstancePathsDto {
         instance_dir: path_to_string(&instance_dir),
@@ -544,7 +559,12 @@ pub async fn list_instances(state: &AppState) -> Result<InstanceListDto, AppErro
             warnings.push(format!("Сборка «{file_name}» пропущена: {err}"));
             continue;
         }
-        match detail_from_instance(&state.paths, instance, state.session_hub.is_running(&folder_uuid)) {
+        match detail_from_instance_in_dir(
+            &state.paths,
+            instance,
+            entry.path(),
+            state.session_hub.is_running(&folder_uuid),
+        ) {
             Ok(detail) => instances.push(detail),
             Err(err) => warnings.push(format!("Сборка «{file_name}» пропущена: {err}")),
         }

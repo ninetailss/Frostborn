@@ -693,7 +693,7 @@ export function SettingsPage() {
                     }))
                   }
                   label="Применять к новым сборкам"
-                  description="При создании сборки, установке модпака и P2P-синхронизации."
+                  description="При создании сборки, установке модпака и получении сборки от друга."
                   disabled={saving}
                 />
                 <Switch
@@ -894,7 +894,7 @@ export function SettingsPage() {
                     backups: { ...previous.backups, beforeSync },
                   }))
                 }
-                label="Бэкап перед P2P-синхронизацией"
+                label="Бэкап перед синхронизацией сборки"
                 description="Создавать копию миров перед обновлением сборки от друга."
                 disabled={saving}
               />

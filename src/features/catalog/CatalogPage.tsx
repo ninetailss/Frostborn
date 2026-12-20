@@ -101,7 +101,7 @@ const ProjectCard = memo(function ProjectCard({
   onOpen: (project: CatalogProjectSummary) => void;
 }) {
   return (
-    <Card className="flex flex-col p-4 transition-colors duration-150 hover:border-sky-400/30">
+    <Card className="flex flex-col p-4 transition-[border-color,transform] duration-150 ease-out hover:-translate-y-px hover:border-sky-400/30">
       <div className="flex items-start gap-3">
         <CatalogIcon iconUrl={project.iconUrl} title={project.title} size="sm" />
         <div className="min-w-0 flex-1">
@@ -547,6 +547,7 @@ export function CatalogPage() {
       <ProjectModal
         project={selectedProject}
         targetInstance={targetInstance}
+        hasInstances={instances.length > 0}
         onClose={() => setSelectedProject(null)}
         onInstalled={() => undefined}
         onModpackInstalled={(created) => navigate(`/instances/${created.id}`)}
