@@ -458,7 +458,7 @@ fn io_read_error(err: std::io::Error) -> AppError {
 
 async fn read_instance_by_uuid(paths: &AppPaths, uuid: &Uuid) -> Result<Instance, AppError> {
     let canonical = uuid.to_string();
-    let path = paths.instances_dir.join(&canonical).join("instance.json");
+    let path = paths.instance_dir(&canonical)?.join("instance.json");
     let bytes = tokio::fs::read(&path).await.map_err(io_read_error)?;
     let instance: Instance = serde_json::from_slice(&bytes).map_err(|err| {
         AppError::storage_io(
@@ -508,9 +508,6 @@ pub async fn list_instances(state: &AppState) -> Result<InstanceListDto, AppErro
             Ok(file_type) if file_type.is_dir() => {}
             _ => continue,
         }
-        let Ok(folder_uuid) = Uuid::parse_str(&file_name) else {
-            continue;
-        };
         let path = entry.path().join("instance.json");
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => bytes,
@@ -531,9 +528,15 @@ pub async fn list_instances(state: &AppState) -> Result<InstanceListDto, AppErro
                 continue;
             }
         };
+        let Ok(folder_uuid) = Uuid::parse_str(&instance.id) else {
+            warnings.push(format!(
+                "Сборка «{file_name}» пропущена: некорректный идентификатор в instance.json."
+            ));
+            continue;
+        };
         if instance.id != folder_uuid.to_string() {
             warnings.push(format!(
-                "Сборка «{file_name}» пропущена: идентификатор в instance.json не совпадает с каталогом."
+                "Сборка «{file_name}» пропущена: идентификатор в instance.json некорректен."
             ));
             continue;
         }
@@ -643,7 +646,9 @@ pub async fn create_instance(
     validate_instance(&instance)?;
 
     let staging = state.paths.instances_dir.join(format!(".creating-{}", id.simple()));
-    let final_dir = state.paths.instances_dir.join(id.to_string());
+    let final_dir = state
+        .paths
+        .new_instance_dir(&instance.id, &instance.name)?;
 
     let build_result: Result<(), AppError> = async {
         let game_dir = staging.join(".minecraft");
@@ -734,6 +739,7 @@ pub async fn update_instance(
 
     let _guard = state.instances_lock.lock().await;
     let mut instance = read_instance_by_uuid(&state.paths, &uuid).await?;
+    let original_name = instance.name.clone();
 
     if let Some(name) = patch.name {
         instance.name = validate_instance_name(&name)?;
@@ -763,13 +769,25 @@ pub async fn update_instance(
     instance.updated_at = now_rfc3339();
     validate_instance(&instance)?;
 
-    let path = state.paths.instances_dir.join(uuid.to_string()).join("instance.json");
+    let instance_dir = state.paths.instance_dir(&instance.id)?;
+    let path = instance_dir.join("instance.json");
     storage::write_json(&path, &instance, false).map_err(|err| {
         AppError::storage_io(
             "Не удалось сохранить instance.json сборки.",
             Some(err.to_string()),
         )
     })?;
+
+    if instance.name != original_name {
+        if let Ok(target) = state
+            .paths
+            .renamed_instance_dir(&instance.id, &instance.name, &instance_dir)
+        {
+            if target != instance_dir {
+                let _ = tokio::fs::rename(&instance_dir, &target).await;
+            }
+        }
+    }
 
     let detail = detail_from_instance(&state.paths, instance, false)?;
     state.data_changed(entities::INSTANCES, Some(&detail.instance.id));
@@ -788,7 +806,7 @@ pub async fn delete_instance(state: &AppState, instance_id: &str) -> Result<(), 
     let _instance_guard = state.try_lock_instance(&uuid)?;
 
     let _guard = state.instances_lock.lock().await;
-    let dir = state.paths.instances_dir.join(&canonical);
+    let dir = state.paths.instance_dir(&canonical)?;
     if tokio::fs::metadata(&dir).await.is_err() {
         return Err(AppError::instance_not_found());
     }
@@ -900,7 +918,15 @@ mod tests {
         assert_eq!(detail.instance.quick_join.port, 25565);
         assert!(!detail.running);
 
-        let instance_dir = env.state.paths.instances_dir.join(&detail.instance.id);
+        let instance_dir = env.state.paths.instance_dir(&detail.instance.id).expect("dir");
+        let expected_dir_name = format!(
+            "Тестовая сборка ({})",
+            &detail.instance.id.replace('-', "")[..8]
+        );
+        assert_eq!(
+            instance_dir.file_name().and_then(|name| name.to_str()),
+            Some(expected_dir_name.as_str())
+        );
         for subdir in GAME_SUBDIRS {
             assert!(
                 instance_dir.join(".minecraft").join(subdir).is_dir(),
@@ -1015,6 +1041,12 @@ mod tests {
         assert_eq!(fetched.instance.name, "Новое имя");
         assert_eq!(fetched.instance.jvm.preset, JvmPreset::Zgc);
         assert_eq!(fetched.instance.jvm.extra_args[0], "-XX:+UseStringDeduplication");
+        let renamed_dir = env.state.paths.instance_dir(&id).expect("renamed dir");
+        let expected_renamed = format!("Новое имя ({})", &id.replace('-', "")[..8]);
+        assert_eq!(
+            renamed_dir.file_name().and_then(|name| name.to_str()),
+            Some(expected_renamed.as_str())
+        );
 
         let error = update_instance(
             &env.state,
@@ -1081,7 +1113,7 @@ mod tests {
             .await
             .expect("create");
         let id = created.instance.id.clone();
-        let dir = env.state.paths.instances_dir.join(&id);
+        let dir = env.state.paths.instance_dir(&id).expect("instance dir");
         assert!(dir.exists());
         env.clear_events();
 

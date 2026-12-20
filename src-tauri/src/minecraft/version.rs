@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::instances::{Instance, LoaderKind};
 use crate::core::storage;
 use crate::error::AppError;
-use crate::paths::{parse_instance_id, AppPaths};
+use crate::paths::AppPaths;
 use crate::state::AppState;
 
 pub const VERSION_MANIFEST_URL: &str =
@@ -402,8 +402,7 @@ pub async fn ensure_vanilla_json_in(
 }
 
 pub fn game_dir_for_instance(paths: &AppPaths, instance_id: &str) -> Result<PathBuf, AppError> {
-    let uuid = parse_instance_id(instance_id)?;
-    Ok(paths.instances_dir.join(uuid.to_string()).join(".minecraft"))
+    Ok(paths.instance_dir(instance_id)?.join(".minecraft"))
 }
 
 #[derive(Debug, Clone)]

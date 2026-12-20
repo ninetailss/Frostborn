@@ -280,8 +280,7 @@ async fn update_instance_after_game(
     crash_category: Option<String>,
 ) -> Result<(), AppError> {
     let path = paths
-        .instances_dir
-        .join(instance_id.to_string())
+        .instance_dir(&instance_id.to_string())?
         .join("instance.json");
     let bytes = tokio::fs::read(&path)
         .await

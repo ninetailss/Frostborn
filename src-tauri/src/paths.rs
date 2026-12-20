@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use directories::ProjectDirs;
+use directories::{BaseDirs, ProjectDirs};
 use uuid::Uuid;
 
 use crate::error::AppError;
@@ -41,12 +41,25 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// `<DATA_DIR>` через `directories::ProjectDirs`.
+    /// `<DATA_DIR>`: `%APPDATA%\Frostborn` (Windows), `~/Library/Application Support/Frostborn`
+    /// (macOS), `~/.local/share/frostborn` (Linux). Старый путь `...\Frostborn\Frostborn\data`
+    /// автоматически переносится.
     pub fn resolve() -> Result<Self, AppError> {
-        let dirs = ProjectDirs::from("com", "Frostborn", "Frostborn").ok_or_else(|| {
+        let base = BaseDirs::new().ok_or_else(|| {
             AppError::internal("Не удалось определить системный каталог данных приложения.")
         })?;
-        Ok(Self::from_root(dirs.data_dir().to_path_buf()))
+        let app_dir = if cfg!(target_os = "linux") {
+            "frostborn"
+        } else {
+            "Frostborn"
+        };
+        let root = base.data_dir().join(app_dir);
+        if let Some(legacy) = ProjectDirs::from("com", "Frostborn", "Frostborn") {
+            migrate_legacy_root(&root, legacy.data_dir());
+        }
+        let paths = Self::from_root(root);
+        paths.migrate_legacy_instance_dirs();
+        Ok(paths)
     }
 
     pub fn from_root(root: PathBuf) -> Self {
@@ -95,14 +108,207 @@ impl AppPaths {
         Ok(())
     }
 
+    /// Каталог сборки по её UUID. Поддерживает читаемые папки `Имя (id)` и старые UUID-папки.
     pub fn instance_dir(&self, id: &str) -> Result<PathBuf, AppError> {
         let uuid = parse_instance_id(id)?;
-        Ok(self.instances_dir.join(uuid.to_string()))
+        let canonical = uuid.to_string();
+        let legacy = self.instances_dir.join(&canonical);
+        if legacy.join("instance.json").is_file() {
+            return Ok(legacy);
+        }
+        if let Ok(entries) = fs::read_dir(&self.instances_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let json_path = path.join("instance.json");
+                let Ok(bytes) = fs::read(&json_path) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    continue;
+                };
+                if value.get("id").and_then(|value| value.as_str()) == Some(canonical.as_str()) {
+                    return Ok(path);
+                }
+            }
+        }
+        // Каталог ещё не создан (или данные повреждены): возвращаем канонический путь,
+        // чтобы вызывающий код получил обычную ошибку «сборка не найдена».
+        Ok(legacy)
+    }
+
+    /// Новый читаемый каталог для создаваемой сборки: `instances/<Имя> (<8 hex id>)`.
+    pub fn new_instance_dir(&self, id: &str, name: &str) -> Result<PathBuf, AppError> {
+        self.target_instance_dir(id, name, None)
+    }
+
+    /// Каталог для переименованной сборки (не совпадает с текущим и не занят другой).
+    pub fn renamed_instance_dir(
+        &self,
+        id: &str,
+        name: &str,
+        current: &Path,
+    ) -> Result<PathBuf, AppError> {
+        self.target_instance_dir(id, name, Some(current))
+    }
+
+    fn target_instance_dir(
+        &self,
+        id: &str,
+        name: &str,
+        current: Option<&Path>,
+    ) -> Result<PathBuf, AppError> {
+        let uuid = parse_instance_id(id)?;
+        let slug = sanitize_folder_slug(name);
+        let simple = uuid.simple().to_string();
+        for len in [8usize, 12, 36] {
+            let candidate = self
+                .instances_dir
+                .join(format!("{slug} ({})", &simple[..len]));
+            if current.is_some_and(|path| path == candidate) || !candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+        for suffix in 2..=999 {
+            let candidate = self
+                .instances_dir
+                .join(format!("{slug} ({simple}) {suffix}"));
+            if !candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+        Err(AppError::storage_io(
+            "Не удалось подобрать имя каталога сборки.",
+            None,
+        ))
+    }
+
+    /// Переименовывает старые UUID-каталоги сборок в читаемые `Имя (id)`.
+    pub fn migrate_legacy_instance_dirs(&self) {
+        let Ok(entries) = fs::read_dir(&self.instances_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if file_name.starts_with('.') {
+                continue;
+            }
+            let Ok(uuid) = Uuid::parse_str(&file_name) else {
+                continue;
+            };
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let json_path = path.join("instance.json");
+            let Ok(bytes) = fs::read(&json_path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            if value.get("id").and_then(|item| item.as_str()) != Some(file_name.as_str()) {
+                continue;
+            }
+            let name = value
+                .get("name")
+                .and_then(|item| item.as_str())
+                .unwrap_or("instance");
+            if let Ok(target) = self.target_instance_dir(&uuid.to_string(), name, Some(&path)) {
+                if target != path {
+                    let _ = fs::rename(&path, &target);
+                }
+            }
+        }
     }
 
     pub fn backups_dir_for(&self, id: &str) -> Result<PathBuf, AppError> {
         let uuid = parse_instance_id(id)?;
         Ok(self.backups_dir.join(uuid.to_string()))
+    }
+}
+
+/// Безопасное имя папки из названия сборки (без запрещённых в Windows символов).
+fn sanitize_folder_slug(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim().trim_end_matches('.').trim();
+    let mut slug = if trimmed.is_empty() {
+        "instance".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let stem = slug
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let is_reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if is_reserved {
+        slug.push('_');
+    }
+    let limited: String = slug.chars().take(48).collect();
+    let limited = limited.trim_end_matches([' ', '.']).trim();
+    if limited.is_empty() {
+        "instance".to_string()
+    } else {
+        limited.to_string()
+    }
+}
+
+/// Переносит данные из старого каталога `...\Frostborn\Frostborn\data` в новый.
+fn migrate_legacy_root(new_root: &Path, legacy_root: &Path) {
+    if new_root == legacy_root || !legacy_root.is_dir() {
+        return;
+    }
+    let has_legacy_data = ["config.json", "accounts.json", "instances"]
+        .iter()
+        .any(|name| legacy_root.join(name).exists());
+    if !has_legacy_data {
+        return;
+    }
+    if new_root.join("config.json").exists() || new_root.join("instances").exists() {
+        return;
+    }
+    if fs::create_dir_all(new_root).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(legacy_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let target = new_root.join(entry.file_name());
+        if target.exists() {
+            continue;
+        }
+        let _ = fs::rename(entry.path(), target);
+    }
+    let _ = fs::remove_dir(legacy_root);
+    if let Some(parent) = legacy_root.parent() {
+        if parent != new_root {
+            let _ = fs::remove_dir(parent);
+        }
     }
 }
 
@@ -133,5 +339,66 @@ mod tests {
         let dir = paths.instance_dir(id).expect("uuid path");
         assert!(dir.starts_with(&paths.instances_dir));
         assert!(dir.ends_with("5627dd98-e6be-3c21-b8a8-e92344183641"));
+    }
+
+    #[test]
+    fn sanitizes_folder_slug_for_windows() {
+        assert_eq!(sanitize_folder_slug("  Моя   сборка  "), "Моя сборка");
+        assert_eq!(sanitize_folder_slug("CON"), "CON_");
+        assert_eq!(sanitize_folder_slug("a/b:c*?"), "a_b_c__");
+        assert_eq!(sanitize_folder_slug("..."), "instance");
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("frostborn-paths-{label}-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn resolves_readable_instance_dir_and_migrates_legacy() {
+        let root = temp_root("readable");
+        let paths = AppPaths::from_root(root.clone());
+        fs::create_dir_all(&paths.instances_dir).unwrap();
+        let id = "5627DD98-E6BE-3C21-B8A8-E92344183641";
+        let canonical = id.to_lowercase();
+        let legacy = paths.instances_dir.join(&canonical);
+        fs::create_dir_all(legacy.join(".minecraft")).unwrap();
+        fs::write(
+            legacy.join("instance.json"),
+            format!(r#"{{"id":"{canonical}","name":"Моя сборка"}}"#),
+        )
+        .unwrap();
+
+        paths.migrate_legacy_instance_dirs();
+        let migrated = paths.instance_dir(id).expect("migrated dir");
+        assert_eq!(
+            migrated.file_name().unwrap().to_string_lossy(),
+            "Моя сборка (5627dd98)"
+        );
+        assert!(!legacy.exists());
+        assert!(paths.instance_dir(id).unwrap().join(".minecraft").is_dir());
+
+        let renamed = paths
+            .renamed_instance_dir(id, "Новое имя", &migrated)
+            .expect("renamed");
+        assert_eq!(
+            renamed.file_name().unwrap().to_string_lossy(),
+            "Новое имя (5627dd98)"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn migrates_legacy_nested_data_root() {
+        let base = temp_root("nested");
+        let new_root = base.join("Frostborn");
+        let legacy_root = new_root.join("Frostborn").join("data");
+        fs::create_dir_all(legacy_root.join("instances")).unwrap();
+        fs::write(legacy_root.join("config.json"), b"{}").unwrap();
+
+        migrate_legacy_root(&new_root, &legacy_root);
+        assert!(new_root.join("config.json").is_file());
+        assert!(new_root.join("instances").is_dir());
+        assert!(!legacy_root.exists());
+        let _ = fs::remove_dir_all(base);
     }
 }

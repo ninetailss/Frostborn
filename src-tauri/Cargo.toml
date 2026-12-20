@@ -1,6 +1,6 @@
 [package]
 name = "frostborn"
-version = "0.1.0"
+version = "0.1.1"
 description = "Frostborn — быстрый морозный Minecraft-лаунчер"
 authors = ["Frostborn"]
 edition = "2021"
