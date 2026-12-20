@@ -1,0 +1,473 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileArchive,
+  Layers,
+  Loader2,
+  RefreshCw,
+} from "lucide-react";
+
+import { Button } from "../../components/ui/Button";
+import { Badge, EmptyState } from "../../components/ui/Feedback";
+import { Field, Select } from "../../components/ui/Form";
+import { Modal } from "../../components/ui/Modal";
+import { TaskProgressView } from "../../components/ui/TaskProgressView";
+import { useToast } from "../../components/ui/Toast";
+import { useTaskProgress } from "../../context/TaskProgressContext";
+import { useResource } from "../../hooks/useResource";
+import { cn, formatBytes, formatCompact, formatDate, loaderLabel } from "../../lib/format";
+import { api, toAppError } from "../../lib/ipc";
+import type {
+  CatalogProjectDetails,
+  CatalogProjectSummary,
+  CatalogSource,
+  CatalogVersion,
+  ContentType,
+  InstanceDetail,
+} from "../../lib/types";
+import { CatalogIcon } from "./CatalogIcon";
+
+export interface CatalogProjectRef {
+  source: CatalogSource;
+  id: string;
+  contentType: ContentType;
+  summary: CatalogProjectSummary;
+}
+
+function stripHtml(raw: string): string {
+  return raw
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function versionChannelLabel(kind: string): string {
+  switch (kind) {
+    case "release":
+      return "Релиз";
+    case "beta":
+      return "Бета";
+    case "alpha":
+      return "Альфа";
+    default:
+      return kind;
+  }
+}
+
+export function ProjectModal({
+  project,
+  targetInstance,
+  onClose,
+  onInstalled,
+  onRequestImport,
+}: {
+  project: CatalogProjectRef | null;
+  targetInstance: InstanceDetail | null;
+  onClose: () => void;
+  onInstalled: () => void;
+  onRequestImport: () => void;
+}) {
+  const { push } = useToast();
+  const { tasks } = useTaskProgress();
+  const [selectedVersionId, setSelectedVersionId] = useState("");
+  const [installTaskId, setInstallTaskId] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const isModpack = project?.contentType === "modpack";
+  const detailsResource = useResource<CatalogProjectDetails | null>(
+    () =>
+      project
+        ? api.catalogGetProject(project.source, project.id, project.contentType)
+        : Promise.resolve(null),
+    [project?.source, project?.id, project?.contentType],
+  );
+  const versionsResource = useResource<CatalogVersion[]>(
+    () =>
+      project && !isModpack
+        ? api.catalogListVersions({
+            source: project.source,
+            projectId: project.id,
+            instanceId: targetInstance?.id,
+            contentType: project.contentType,
+          })
+        : Promise.resolve([]),
+    [project?.source, project?.id, project?.contentType, targetInstance?.id, isModpack],
+  );
+
+  useEffect(() => {
+    setSelectedVersionId("");
+    setInstalling(false);
+    setInstallTaskId(null);
+    setCancelling(false);
+    setError(null);
+  }, [project?.source, project?.id, project?.contentType]);
+
+  const versions = versionsResource.data ?? [];
+
+  useEffect(() => {
+    if (isModpack) return;
+    if (versions.length === 0) {
+      if (selectedVersionId) setSelectedVersionId("");
+      return;
+    }
+    if (!versions.some((version) => version.id === selectedVersionId)) {
+      setSelectedVersionId(versions[0].id);
+    }
+  }, [versions, selectedVersionId, isModpack]);
+
+  const selectedVersion = useMemo(
+    () => versions.find((version) => version.id === selectedVersionId) ?? null,
+    [versions, selectedVersionId],
+  );
+  const requiredDependencies = useMemo(
+    () =>
+      (selectedVersion?.dependencies ?? []).filter(
+        (dependency) => dependency.dependencyType === "required",
+      ),
+    [selectedVersion],
+  );
+  const optionalDependencies = useMemo(
+    () =>
+      (selectedVersion?.dependencies ?? []).filter(
+        (dependency) => dependency.dependencyType !== "required",
+      ),
+    [selectedVersion],
+  );
+
+  const progress = installTaskId ? tasks[installTaskId] : undefined;
+  const details = detailsResource.data;
+  const summary = details ?? project?.summary ?? null;
+  const descriptionText = useMemo(() => {
+    const raw = details?.body || project?.summary.description || "";
+    return stripHtml(raw);
+  }, [details?.body, project?.summary.description]);
+
+  const handleInstall = async () => {
+    if (!project || !targetInstance || !selectedVersion || installing) return;
+    const nextTaskId = crypto.randomUUID();
+    setInstalling(true);
+    setInstallTaskId(nextTaskId);
+    setCancelling(false);
+    setError(null);
+    try {
+      const result = await api.catalogInstall(
+        targetInstance.id,
+        project.source,
+        project.contentType,
+        project.id,
+        selectedVersion.id,
+        nextTaskId,
+      );
+      const installedTotal = result.installedFiles.length;
+      const depsTotal = result.dependenciesInstalled.length;
+      push({
+        tone: "success",
+        title: "Контент установлен",
+        description: `Установлено файлов: ${installedTotal}${
+          depsTotal > 0 ? `, зависимостей: ${depsTotal}` : ""
+        }. Сборка: «${targetInstance.name}».`,
+      });
+      onInstalled();
+      onClose();
+    } catch (reason) {
+      const appError = toAppError(reason);
+      if (appError.code === "TASK_CANCELLED") {
+        push({ tone: "info", title: "Установка отменена" });
+        setError("Установка отменена. Целевые каталоги не изменены.");
+      } else {
+        const message = appError.details ? `${appError.message} (${appError.details})` : appError.message;
+        setError(message);
+        push({ tone: "error", title: "Не удалось установить контент", description: appError.message });
+      }
+    } finally {
+      setInstalling(false);
+      setInstallTaskId(null);
+      setCancelling(false);
+    }
+  };
+
+  const cancelInstall = async () => {
+    if (!installTaskId || cancelling) return;
+    setCancelling(true);
+    try {
+      await api.cancelTask(installTaskId);
+    } catch {
+      setCancelling(false);
+    }
+  };
+
+  const handleClose = () => {
+    if (!installing) onClose();
+  };
+
+  const iconUrl = summary?.iconUrl ?? project?.summary.iconUrl ?? null;
+  const title = summary?.title ?? project?.summary.title ?? "Проект";
+  const sourceLabel = (project?.source ?? summary?.source) === "modrinth" ? "Modrinth" : "CurseForge";
+
+  return (
+    <Modal
+      open={Boolean(project)}
+      onClose={handleClose}
+      title={title}
+      description={summary?.description || "Описание проекта."}
+      size="lg"
+      closeOnOverlay={!installing}
+      hideCloseButton={installing}
+      footer={
+        <>
+          <Button variant="secondary" onClick={handleClose} disabled={installing}>
+            Закрыть
+          </Button>
+          {isModpack ? (
+            <Button
+              variant="primary"
+              icon={FileArchive}
+              onClick={() => {
+                onClose();
+                onRequestImport();
+              }}
+            >
+              Импорт модпака из файла
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              icon={Download}
+              loading={installing}
+              disabled={
+                installing ||
+                !targetInstance ||
+                targetInstance.running ||
+                !selectedVersion ||
+                versionsResource.loading
+              }
+              onClick={() => void handleInstall()}
+            >
+              {targetInstance ? `Установить в «${targetInstance.name}»` : "Выберите сборку в каталоге"}
+            </Button>
+          )}
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-start gap-3.5">
+          <CatalogIcon iconUrl={iconUrl} title={title} />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone={project?.source === "modrinth" ? "success" : "accent"}>{sourceLabel}</Badge>
+              <span className="text-xs text-frost-muted">
+                {summary?.author ? `${summary.author} · ` : ""}
+                {formatCompact(summary?.downloads ?? 0)} загрузок
+              </span>
+            </div>
+            {summary && summary.categories.length > 0 ? (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {summary.categories.slice(0, 6).map((category) => (
+                  <Badge key={category} tone="neutral">
+                    {category}
+                  </Badge>
+                ))}
+              </div>
+            ) : null}
+          </div>
+          <Button
+            variant="ghost"
+            size="iconSm"
+            aria-label="Обновить данные проекта"
+            title="Обновить данные проекта"
+            onClick={() => {
+              detailsResource.reload();
+              if (!isModpack) versionsResource.reload();
+            }}
+          >
+            <RefreshCw className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
+          </Button>
+        </div>
+
+        {detailsResource.loading && !details ? (
+          <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-3 text-xs text-frost-muted">
+            <Loader2 className="h-4 w-4 animate-spin text-sky-300" aria-hidden="true" />
+            Загрузка описания проекта…
+          </div>
+        ) : descriptionText ? (
+          <div className="max-h-44 overflow-y-auto whitespace-pre-line rounded-xl border border-slate-800/80 bg-frost-bg/30 px-3.5 py-3 text-[13px] leading-relaxed text-slate-300">
+            {descriptionText}
+          </div>
+        ) : null}
+
+        {isModpack ? (
+          <div className="flex items-start gap-2.5 rounded-xl border border-sky-400/20 bg-sky-400/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-muted">
+            <Layers className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" strokeWidth={1.9} aria-hidden="true" />
+            <span>
+              Модпак устанавливается как новая сборка из файла. Нажмите «Импорт модпака из файла».
+            </span>
+          </div>
+        ) : (
+          <>
+            {!targetInstance ? (
+              <div className="flex items-start gap-2.5 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-warning">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+                <span>
+                  Целевая сборка не выбрана. Выберите сборку в панели каталога, чтобы установить контент.
+                </span>
+              </div>
+            ) : targetInstance.running ? (
+              <div className="flex items-start gap-2.5 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-warning">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+                <span>
+                  Сборка «{targetInstance.name}» запущена. Остановите игру, чтобы устанавливать контент.
+                </span>
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-xl border border-slate-800/80 bg-frost-bg/30 px-3.5 py-2.5 text-[11px] text-frost-muted">
+                <span>
+                  Целевая сборка: <span className="text-slate-300">{targetInstance.name}</span>
+                </span>
+                <span>Minecraft {targetInstance.minecraftVersion}</span>
+                <span>
+                  {loaderLabel(targetInstance.loader.kind)}
+                  {targetInstance.loader.version ? ` ${targetInstance.loader.version}` : ""}
+                </span>
+              </div>
+            )}
+
+            {targetInstance &&
+            project?.contentType === "mod" &&
+            targetInstance.loader.kind === "vanilla" ? (
+              <div className="rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-warning">
+                Сборка использует Vanilla без модового загрузчика — установленный мод не будет загружен
+                игрой. Выберите Fabric, Quilt, Forge или NeoForge в настройках запуска сборки.
+              </div>
+            ) : null}
+
+            {versionsResource.loading ? (
+              <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-4 text-xs text-frost-muted">
+                <Loader2 className="h-4 w-4 animate-spin text-sky-300" aria-hidden="true" />
+                Загрузка совместимых версий…
+              </div>
+            ) : versionsResource.error ? (
+              <div className="space-y-2.5 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-xs text-frost-danger">
+                <div className="break-words">
+                  {versionsResource.error.message}
+                  {versionsResource.error.details ? ` (${versionsResource.error.details})` : ""}
+                </div>
+                <Button variant="secondary" size="sm" icon={RefreshCw} onClick={versionsResource.reload}>
+                  Повторить
+                </Button>
+              </div>
+            ) : versions.length === 0 ? (
+              <EmptyState
+                compact
+                icon={Layers}
+                title="Нет совместимых версий"
+                description={
+                  targetInstance
+                    ? `Для сборки «${targetInstance.name}» (Minecraft ${targetInstance.minecraftVersion}) подходящих версий нет.`
+                    : "Выберите сборку, чтобы проверить совместимость версий."
+                }
+              />
+            ) : (
+              <>
+                <Field
+                  label="Версия для установки"
+                  htmlFor="catalog-version-select"
+                  hint={`Совместимых версий: ${versions.length}.`}
+                >
+                  <Select
+                    id="catalog-version-select"
+                    value={selectedVersionId}
+                    onChange={(event) => {
+                      setSelectedVersionId(event.target.value);
+                      if (error) setError(null);
+                    }}
+                    disabled={installing}
+                  >
+                    {versions.map((version) => (
+                      <option key={version.id} value={version.id}>
+                        {version.versionNumber} · {versionChannelLabel(version.versionType)}
+                        {version.datePublished ? ` · ${formatDate(version.datePublished)}` : ""}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+
+                {selectedVersion ? (
+                  <div className="rounded-xl border border-slate-800/80 bg-frost-bg/30 px-3.5 py-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-frost-text">
+                        Версия {selectedVersion.versionNumber}
+                        <span className="ml-2 font-normal text-frost-muted">
+                          {versionChannelLabel(selectedVersion.versionType)}
+                        </span>
+                      </span>
+                      <span className="text-[11px] text-frost-muted">
+                        {formatBytes(selectedVersion.file.size)}
+                      </span>
+                    </div>
+                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                      {selectedVersion.gameVersions.slice(0, 8).map((value) => (
+                        <Badge key={`mc-${value}`} tone="neutral">
+                          MC {value}
+                        </Badge>
+                      ))}
+                      {selectedVersion.loaders.map((value) => (
+                        <Badge key={`loader-${value}`} tone="accent">
+                          {value}
+                        </Badge>
+                      ))}
+                    </div>
+                    <div
+                      className={cn(
+                        "mt-2.5 flex items-start gap-2 text-xs leading-relaxed",
+                        requiredDependencies.length > 0 ? "text-slate-300" : "text-frost-muted",
+                      )}
+                    >
+                      <CheckCircle2
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-frost-success"
+                        strokeWidth={1.9}
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {requiredDependencies.length > 0
+                          ? `Обязательных зависимостей: ${requiredDependencies.length} — установятся автоматически.`
+                          : "Обязательных зависимостей нет."}
+                        {optionalDependencies.length > 0
+                          ? ` Дополнительных: ${optionalDependencies.length}.`
+                          : ""}
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            )}
+          </>
+        )}
+
+        {progress && installing ? (
+          <TaskProgressView task={progress} onCancel={cancelInstall} cancelling={cancelling} />
+        ) : null}
+
+        {error ? (
+          <div
+            role="alert"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+          >
+            {error}
+          </div>
+        ) : null}
+      </div>
+    </Modal>
+  );
+}

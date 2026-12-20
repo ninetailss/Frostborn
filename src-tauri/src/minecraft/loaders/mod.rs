@@ -1,0 +1,561 @@
+pub mod fabric;
+pub mod forge;
+pub mod neoforge;
+pub mod quilt;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use serde::Serialize;
+use tokio::process::Command;
+
+use crate::core::instances::{self, Instance, InstanceDetailDto, LoaderInfo, LoaderKind};
+use crate::core::progress::{begin_task, TaskReporter};
+use crate::core::storage;
+use crate::core::time::now_rfc3339;
+use crate::error::AppError;
+use crate::events::entities;
+use crate::java;
+use crate::minecraft::download::{download_jobs, DownloadJob};
+use crate::minecraft::version::{
+    ensure_vanilla_json_in, game_dir_for_instance, merge_versions, read_version_json,
+    version_json_path, VersionJson,
+};
+use crate::paths::parse_instance_id;
+use crate::state::AppState;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoaderVersionDto {
+    pub version: String,
+    pub stable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoaderVersionListDto {
+    pub versions: Vec<LoaderVersionDto>,
+}
+
+pub fn loader_label(kind: LoaderKind) -> &'static str {
+    match kind {
+        LoaderKind::Vanilla => "Vanilla",
+        LoaderKind::Fabric => "Fabric",
+        LoaderKind::Quilt => "Quilt",
+        LoaderKind::Forge => "Forge",
+        LoaderKind::Neoforge => "NeoForge",
+    }
+}
+
+pub fn resolved_version_id(kind: LoaderKind, mc_version: &str, loader_version: &str) -> String {
+    let prefix = match kind {
+        LoaderKind::Vanilla => "vanilla",
+        LoaderKind::Fabric => "fabric",
+        LoaderKind::Quilt => "quilt",
+        LoaderKind::Forge => "forge",
+        LoaderKind::Neoforge => "neoforge",
+    };
+    let raw = format!("{prefix}-{mc_version}-{loader_version}");
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub async fn list_loader_versions(
+    state: &AppState,
+    kind: LoaderKind,
+    mc_version: &str,
+) -> Result<LoaderVersionListDto, AppError> {
+    let versions = match kind {
+        LoaderKind::Vanilla => Vec::new(),
+        LoaderKind::Fabric => fabric::list_loaders(state, mc_version).await?,
+        LoaderKind::Quilt => quilt::list_loaders(state, mc_version).await?,
+        LoaderKind::Forge => forge::list_loaders(state, mc_version)
+            .await?
+            .into_iter()
+            .map(|version| LoaderVersionDto { version, stable: true })
+            .collect(),
+        LoaderKind::Neoforge => neoforge::list_loaders(state, mc_version)
+            .await?
+            .into_iter()
+            .map(|version| LoaderVersionDto { version, stable: true })
+            .collect(),
+    };
+    Ok(LoaderVersionListDto { versions })
+}
+
+/// Создаёт фиктивный launcher_profiles.json, без которого инсталлятор Forge/NeoForge падает.
+pub fn ensure_fake_launcher_profiles(game_dir: &Path) -> Result<(), AppError> {
+    let path = game_dir.join("launcher_profiles.json");
+    let contents = br#"{"profiles":{},"selectedProfile":"","clientToken":"","authentication":{},"version":3}"#;
+    storage::write_atomic(&path, contents, false).map_err(|err| {
+        AppError::coded_details(
+            "STORAGE_IO",
+            "Не удалось создать launcher_profiles.json для инсталлятора загрузчика.",
+            err.to_string(),
+        )
+    })
+}
+
+fn version_dir_names(game_dir: &Path) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(game_dir.join("versions")) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                names.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    names
+}
+
+fn find_installed_child_json(
+    game_dir: &Path,
+    before_dirs: &HashSet<String>,
+    hint: &str,
+    mc_version: &str,
+    resolved_id: &str,
+) -> Option<PathBuf> {
+    let versions_root = game_dir.join("versions");
+    let entries = std::fs::read_dir(&versions_root).ok()?;
+    let mut new_candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut fallback: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if dir_name == resolved_id || dir_name == mc_version {
+            continue;
+        }
+        let json_path = entry.path().join(format!("{dir_name}.json"));
+        if !json_path.is_file() {
+            continue;
+        }
+        let Ok(json) = read_version_json(&json_path) else {
+            continue;
+        };
+        if json.main_class.is_none() || json.id == resolved_id || json.id == mc_version {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if !before_dirs.contains(&dir_name) {
+            new_candidates.push((modified, json_path.clone()));
+        }
+        let lower_id = json.id.to_ascii_lowercase();
+        let lower_hint = hint.to_ascii_lowercase();
+        if lower_id.contains(&lower_hint)
+            || lower_id.contains("forge")
+            || lower_id.contains("neoforge")
+            || json.inherits_from.is_some()
+        {
+            fallback.push((modified, json_path));
+        }
+    }
+    new_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    fallback.sort_by(|a, b| b.0.cmp(&a.0));
+    new_candidates
+        .into_iter()
+        .next()
+        .or_else(|| fallback.into_iter().next())
+        .map(|(_, path)| path)
+}
+
+fn installer_log_tail(log: &str) -> String {
+    let trimmed = log.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 2500 {
+        trimmed.to_string()
+    } else {
+        chars[chars.len() - 2500..].iter().collect()
+    }
+}
+
+/// Запускает `java -jar installer.jar --installClient <game_dir>` с фиктивным launcher_profiles.json.
+pub async fn run_installer_jar(
+    java_executable: &str,
+    installer_jar: &Path,
+    game_dir: &Path,
+    label: &str,
+) -> Result<(), AppError> {
+    ensure_fake_launcher_profiles(game_dir)?;
+    let mut command = Command::new(java_executable);
+    command
+        .arg("-jar")
+        .arg(installer_jar)
+        .arg("--installClient")
+        .arg(game_dir)
+        .current_dir(game_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        command.creation_flags(0x0800_0000);
+    }
+    let output = tokio::time::timeout(Duration::from_secs(600), command.output())
+        .await
+        .map_err(|_| {
+            AppError::coded(
+                "LOADER_INSTALL_FAILED",
+                format!("Инсталлятор {label} не завершился за 10 минут."),
+            )
+        })?
+        .map_err(|err| {
+            AppError::coded_details(
+                "LOADER_INSTALL_FAILED",
+                format!("Не удалось запустить инсталлятор {label}."),
+                err.to_string(),
+            )
+        })?;
+    if !output.status.success() {
+        let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+        log.push('\n');
+        log.push_str(&String::from_utf8_lossy(&output.stderr));
+        return Err(AppError::coded_details(
+            "LOADER_INSTALL_FAILED",
+            format!(
+                "Инсталлятор {label} завершился с кодом {}.",
+                output.status.code().unwrap_or(-1)
+            ),
+            installer_log_tail(&log),
+        ));
+    }
+    Ok(())
+}
+
+async fn install_via_installer(
+    state: &AppState,
+    game_dir: &Path,
+    mc_version: &str,
+    loader_version: &str,
+    installer_url: &str,
+    label: &str,
+    resolved_id: &str,
+    reporter: &Arc<TaskReporter>,
+) -> Result<VersionJson, AppError> {
+    let required_major = java::required_java_major(mc_version);
+    reporter.set_stage("preparing", Some(&format!("Подбор Java {required_major} для инсталлятора {label}…")));
+    let runtime = java::ensure_runtime_for_major(state, required_major, None, None).await?;
+
+    let installers_dir = game_dir.join(".frostborn").join("installers");
+    tokio::fs::create_dir_all(&installers_dir)
+        .await
+        .map_err(|err| AppError::storage_io("Не удалось создать каталог инсталляторов.", Some(err.to_string())))?;
+    let safe_version: String = loader_version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let installer_path = installers_dir.join(format!(
+        "{}-{safe_version}-installer.jar",
+        label.to_ascii_lowercase()
+    ));
+    let _ = tokio::fs::remove_file(&installer_path).await;
+
+    let before = version_dir_names(game_dir);
+    let job = DownloadJob {
+        url: installer_url.to_string(),
+        destination: installer_path.clone(),
+        sha1: None,
+        sha256: None,
+        sha512: None,
+        size: None,
+        label: Some(format!("{label} {loader_version} installer.jar")),
+    };
+    download_jobs(&state.http, reporter, vec![job], 1).await?;
+
+    reporter.set_stage("installing", Some(&format!("Инсталлятор {label} {loader_version}…")));
+    let run_result = run_installer_jar(&runtime.executable, &installer_path, game_dir, label).await;
+    let _ = tokio::fs::remove_file(&installer_path).await;
+    run_result?;
+
+    let hint = loader_version.split('.').next().unwrap_or(loader_version).to_string();
+    let Some(child_path) = find_installed_child_json(
+        game_dir,
+        &before,
+        if label == "NeoForge" { "neoforge" } else { &hint },
+        mc_version,
+        resolved_id,
+    ) else {
+        return Err(AppError::coded(
+            "LOADER_INSTALL_FAILED",
+            format!("Инсталлятор {label} завершился успешно, но установленный профиль версии не найден."),
+        ));
+    };
+    read_version_json(&child_path)
+}
+
+async fn install_and_merge(
+    state: &AppState,
+    instance: &Instance,
+    kind: LoaderKind,
+    version: &str,
+    reporter: &Arc<TaskReporter>,
+) -> Result<(String, VersionJson), AppError> {
+    if kind == LoaderKind::Vanilla {
+        return Err(AppError::invalid_input("Vanilla не требует установки загрузчика."));
+    }
+    let version = version.trim();
+    if version.is_empty() {
+        return Err(AppError::invalid_input("Не указана версия загрузчика."));
+    }
+    let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
+    let mc_version = instance.minecraft_version.clone();
+    reporter.set_stage(
+        "preparing",
+        Some(&format!("Получение Vanilla-профиля {mc_version}…")),
+    );
+    let vanilla = ensure_vanilla_json_in(state, &game_dir, &mc_version).await?;
+    let resolved_id = resolved_version_id(kind, &mc_version, version);
+
+    let child = match kind {
+        LoaderKind::Fabric => fabric::fetch_profile(state, &mc_version, version).await?,
+        LoaderKind::Quilt => quilt::fetch_profile(state, &mc_version, version).await?,
+        LoaderKind::Forge => {
+            let url = forge::installer_url(&mc_version, version);
+            install_via_installer(state, &game_dir, &mc_version, version, &url, "Forge", &resolved_id, reporter).await?
+        }
+        LoaderKind::Neoforge => {
+            let url = neoforge::installer_url(&mc_version, version);
+            install_via_installer(state, &game_dir, &mc_version, version, &url, "NeoForge", &resolved_id, reporter).await?
+        }
+        LoaderKind::Vanilla => unreachable!(),
+    };
+
+    let merged = merge_versions(&vanilla, &child, &resolved_id, &mc_version);
+    if merged.main_class.is_none() {
+        return Err(AppError::coded(
+            "LOADER_INSTALL_FAILED",
+            "Слитый профиль загрузчика не содержит mainClass.",
+        ));
+    }
+    let path = version_json_path(&game_dir, &resolved_id);
+    reporter.set_stage("installing", Some("Сохранение профиля запуска…"));
+    storage::write_json(&path, &merged, false).map_err(|err| {
+        AppError::coded_details(
+            "LOADER_INSTALL_FAILED",
+            "Не удалось сохранить слитый профиль загрузчика.",
+            err.to_string(),
+        )
+    })?;
+    Ok((resolved_id, merged))
+}
+
+async fn persist_loader_metadata(
+    state: &AppState,
+    uuid: &uuid::Uuid,
+    kind: LoaderKind,
+    version: &str,
+    resolved_id: &str,
+) -> Result<Instance, AppError> {
+    let path = state
+        .paths
+        .instances_dir
+        .join(uuid.to_string())
+        .join("instance.json");
+    let bytes = tokio::fs::read(&path).await.map_err(|err| {
+        AppError::storage_io("Не удалось прочитать instance.json сборки.", Some(err.to_string()))
+    })?;
+    let mut instance: Instance = serde_json::from_slice(&bytes).map_err(|err| {
+        AppError::storage_io("instance.json сборки повреждён.", Some(err.to_string()))
+    })?;
+    instance.loader = LoaderInfo {
+        kind,
+        version: Some(version.to_string()),
+        resolved_version_id: Some(resolved_id.to_string()),
+    };
+    instance.updated_at = now_rfc3339();
+    storage::write_json(&path, &instance, false).map_err(|err| {
+        AppError::storage_io("Не удалось сохранить данные загрузчика.", Some(err.to_string()))
+    })?;
+    let id_text = uuid.to_string();
+    state.data_changed(entities::INSTANCES, Some(&id_text));
+    Ok(instance)
+}
+
+/// Устанавливает загрузчик в сборку, сливает профиль с Vanilla и сохраняет resolved version JSON.
+pub async fn install_loader(
+    state: &AppState,
+    instance_id: &str,
+    kind: LoaderKind,
+    loader_version: String,
+    task_id: Option<String>,
+) -> Result<InstanceDetailDto, AppError> {
+    if kind == LoaderKind::Vanilla {
+        return Err(AppError::invalid_input("Vanilla не требует установки загрузчика."));
+    }
+    let uuid = parse_instance_id(instance_id)?;
+    let _guard = state.try_lock_instance(&uuid)?;
+    let instance = instances::load_instance(state, instance_id).await?;
+    let version = loader_version.trim().to_string();
+    if version.is_empty() {
+        return Err(AppError::invalid_input("Не указана версия загрузчика."));
+    }
+    let label = format!("Установка {} {version}", loader_label(kind));
+    let (task_id, reporter) = begin_task(state, task_id, "loader", &label)?;
+    let result = install_and_merge(state, &instance, kind, &version, &reporter).await;
+    let outcome = match result {
+        Ok((resolved_id, _)) => match persist_loader_metadata(state, &uuid, kind, &version, &resolved_id).await {
+            Ok(_) => {
+                reporter.finish_ok(Some("Загрузчик установлен."));
+                instances::get_instance(state, instance_id).await
+            }
+            Err(err) => {
+                reporter.finish_error(&err.to_string());
+                Err(err)
+            }
+        },
+        Err(err) => {
+            if err.code() == "TASK_CANCELLED" {
+                reporter.finish_cancelled();
+            } else {
+                reporter.finish_error(&err.to_string());
+            }
+            Err(err)
+        }
+    };
+    state.finish_task(&task_id);
+    outcome
+}
+
+/// Гарантирует наличие установленного resolved-профиля загрузчика перед проверкой файлов и запуском.
+pub async fn ensure_loader_for_launch(
+    state: &AppState,
+    instance: Instance,
+    reporter: &Arc<TaskReporter>,
+) -> Result<Instance, AppError> {
+    if instance.loader.kind == LoaderKind::Vanilla {
+        return Ok(instance);
+    }
+    let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
+    if let Some(resolved_id) = &instance.loader.resolved_version_id {
+        let path = version_json_path(&game_dir, resolved_id);
+        if let Ok(json) = read_version_json(&path) {
+            if json.main_class.is_some() {
+                return Ok(instance);
+            }
+        }
+    }
+    let version = match instance.loader.version.clone().filter(|value| !value.trim().is_empty()) {
+        Some(value) => value,
+        None => {
+            let list = list_loader_versions(state, instance.loader.kind, &instance.minecraft_version).await?;
+            list.versions
+                .first()
+                .map(|item| item.version.clone())
+                .ok_or_else(|| {
+                    AppError::coded(
+                        "LOADER_NOT_FOUND",
+                        format!(
+                            "Не найдено доступных версий {} для Minecraft {}.",
+                            loader_label(instance.loader.kind),
+                            instance.minecraft_version
+                        ),
+                    )
+                })?
+        }
+    };
+    reporter.set_stage(
+        "installing",
+        Some(&format!("Установка {} {version}…", loader_label(instance.loader.kind))),
+    );
+    let (resolved_id, _) = install_and_merge(state, &instance, instance.loader.kind, &version, reporter).await?;
+    let uuid = parse_instance_id(&instance.id)?;
+    persist_loader_metadata(state, &uuid, instance.loader.kind, &version, &resolved_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn builds_resolved_version_ids() {
+        assert_eq!(
+            resolved_version_id(LoaderKind::Fabric, "1.21.1", "0.16.5"),
+            "fabric-1.21.1-0.16.5"
+        );
+        assert_eq!(
+            resolved_version_id(LoaderKind::Forge, "1.20.1", "47.2.0"),
+            "forge-1.20.1-47.2.0"
+        );
+        assert_eq!(
+            resolved_version_id(LoaderKind::Neoforge, "1.21.1", "21.1.72"),
+            "neoforge-1.21.1-21.1.72"
+        );
+    }
+
+    #[test]
+    fn parses_maven_metadata_and_sorts_versions() {
+        let xml = "<metadata><versioning><versions><version>1.20.1-47.1.0</version><version>1.20.1-47.2.0</version><version>1.19.4-45.1.0</version></versions></versioning></metadata>";
+        let mut versions: Vec<String> = forge::parse_maven_metadata(xml)
+            .into_iter()
+            .filter_map(|item| item.strip_prefix("1.20.1-").map(str::to_string))
+            .collect();
+        forge::sort_versions_desc(&mut versions);
+        assert_eq!(versions, vec!["47.2.0".to_string(), "47.1.0".to_string()]);
+    }
+
+    #[test]
+    fn neoforge_prefix_and_installer_urls() {
+        assert_eq!(neoforge::version_prefix("1.21.1").as_deref(), Some("21.1."));
+        assert_eq!(neoforge::version_prefix("1.20.4").as_deref(), Some("20.4."));
+        assert!(neoforge::installer_url("1.20.1", "47.1.106").ends_with("forge-1.20.1-47.1.106-installer.jar"));
+        assert!(neoforge::installer_url("1.21.1", "21.1.72").ends_with("neoforge-21.1.72-installer.jar"));
+        assert!(forge::installer_url("1.20.1", "47.2.0").ends_with("forge-1.20.1-47.2.0-installer.jar"));
+    }
+
+    #[test]
+    fn creates_fake_launcher_profiles() {
+        let root = std::env::temp_dir().join(format!("frostborn-loader-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        ensure_fake_launcher_profiles(&root).expect("profiles");
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("launcher_profiles.json")).expect("read"))
+                .expect("json");
+        assert!(value["profiles"].is_object());
+        assert_eq!(value["version"], 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn finds_new_installed_forge_profile() {
+        let root = std::env::temp_dir().join(format!("frostborn-loader-{}", Uuid::new_v4()));
+        let versions = root.join("versions");
+        std::fs::create_dir_all(versions.join("1.20.1").join("1.20.1")).expect("mkdir");
+        std::fs::write(
+            versions.join("1.20.1").join("1.20.1.json"),
+            r#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main"}"#,
+        )
+        .expect("write");
+        let before = version_dir_names(&root);
+        let forge_dir = versions.join("1.20.1-forge-47.2.0");
+        std::fs::create_dir_all(&forge_dir).expect("mkdir");
+        std::fs::write(
+            forge_dir.join("1.20.1-forge-47.2.0.json"),
+            r#"{"id":"1.20.1-forge-47.2.0","inheritsFrom":"1.20.1","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher"}"#,
+        )
+        .expect("write");
+        let found = find_installed_child_json(&root, &before, "47", "1.20.1", "forge-1.20.1-47.2.0")
+            .expect("installed profile");
+        assert!(found.ends_with("1.20.1-forge-47.2.0.json"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

@@ -1,0 +1,122 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --frost-bg: #0b0f17;
+    --frost-sidebar: #111827;
+    --frost-card: #161f30;
+    --frost-border: rgb(30 41 59 / 0.8);
+    --frost-accent: #38bdf8;
+    --frost-accent-hover: #7dd3fc;
+    --frost-accent-soft: rgb(56 189 248 / 0.12);
+    --frost-text: #f8fafc;
+    --frost-text-muted: #94a3b8;
+    --frost-success: #34d399;
+    --frost-warning: #fbbf24;
+    --frost-danger: #f87171;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  html {
+    background-color: var(--frost-bg);
+  }
+
+  body {
+    margin: 0;
+    overflow: hidden;
+    background-color: var(--frost-bg);
+    color: var(--frost-text);
+    font-family: "Inter Variable", Inter, "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+
+  button {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  ::selection {
+    background: rgb(56 189 248 / 0.28);
+    color: #f8fafc;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(51 65 85 / 0.75) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background: rgb(51 65 85 / 0.7);
+    background-clip: padding-box;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgb(71 85 105 / 0.9);
+    background-clip: padding-box;
+  }
+
+  select option {
+    background-color: #111827;
+    color: #f8fafc;
+  }
+}
+
+@layer utilities {
+  .frost-scrollbar-none {
+    scrollbar-width: none;
+  }
+
+  .frost-scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+
+  .progress-indeterminate {
+    animation: frost-progress 1.4s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,29 @@
+# Frontend
+node_modules/
+dist/
+*.local
+
+# Tauri / Rust
+src-tauri/target/
+src-tauri/gen/
+
+# Logs and OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Secrets and local environment
+.env
+.env.*
+*.local
+
+# Temporary and editor files
+*.tmp
+*.part
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.tsbuildinfo

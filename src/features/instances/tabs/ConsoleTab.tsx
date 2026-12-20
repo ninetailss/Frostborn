@@ -1,0 +1,444 @@
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import {
+  AlertTriangle,
+  ArrowDown,
+  Copy,
+  Eraser,
+  Search,
+  Terminal,
+} from "lucide-react";
+
+import { Button } from "../../../components/ui/Button";
+import { Card, CardHeader } from "../../../components/ui/Card";
+import { Badge, EmptyState, StatusPill } from "../../../components/ui/Feedback";
+import { Input } from "../../../components/ui/Form";
+import { useToast } from "../../../components/ui/Toast";
+import { useResource } from "../../../hooks/useResource";
+import { onGameLog, onGameState } from "../../../lib/events";
+import { cn, formatDate } from "../../../lib/format";
+import { api } from "../../../lib/ipc";
+import type {
+  CrashAnalysis,
+  InstanceDetail,
+  LogLine,
+  SessionSummary,
+} from "../../../lib/types";
+
+type LevelFilter = "all" | "INFO" | "WARN" | "ERROR";
+
+const LEVELS: Array<{ value: LevelFilter; label: string }> = [
+  { value: "all", label: "Все" },
+  { value: "INFO", label: "INFO" },
+  { value: "WARN", label: "WARN" },
+  { value: "ERROR", label: "ERROR" },
+];
+
+/** Ограничение буфера в памяти и числа строк, одновременно живущих в DOM. */
+const MAX_BUFFER_LINES = 10_000;
+const MAX_RENDERED_LINES = 500;
+
+function mergeLines(previous: LogLine[], incoming: LogLine[]): LogLine[] {
+  if (incoming.length === 0) return previous;
+  const last = previous[previous.length - 1];
+  if (!last || incoming[0].seq > last.seq) {
+    const next = previous.concat(incoming);
+    return next.length > MAX_BUFFER_LINES ? next.slice(next.length - MAX_BUFFER_LINES) : next;
+  }
+  const map = new Map<number, LogLine>();
+  for (const line of previous) map.set(line.seq, line);
+  for (const line of incoming) map.set(line.seq, line);
+  const merged = Array.from(map.values()).sort((a, b) => a.seq - b.seq);
+  return merged.length > MAX_BUFFER_LINES ? merged.slice(merged.length - MAX_BUFFER_LINES) : merged;
+}
+
+function levelTextClass(level: string): string {
+  switch (level) {
+    case "INFO":
+      return "text-slate-200";
+    case "WARN":
+      return "text-frost-warning";
+    case "ERROR":
+      return "text-frost-danger";
+    default:
+      return "text-frost-muted";
+  }
+}
+
+const LogRow = memo(function LogRow({ line }: { line: LogLine }) {
+  return (
+    <div className="flex gap-2 whitespace-pre-wrap break-words">
+      <span className="w-9 shrink-0 select-none text-right text-[10px] leading-5 text-frost-muted/40">
+        {line.seq}
+      </span>
+      <span
+        className={cn(
+          "w-11 shrink-0 select-none text-[10px] font-semibold leading-5",
+          levelTextClass(line.level),
+        )}
+      >
+        {line.level === "OTHER" ? "LOG" : line.level}
+      </span>
+      <span className={cn("min-w-0 flex-1", levelTextClass(line.level))}>{line.line}</span>
+    </div>
+  );
+});
+
+export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
+  const { push } = useToast();
+  const resource = useResource(() => api.getConsoleHistory(instance.id), [instance.id]);
+  const [lines, setLines] = useState<LogLine[]>([]);
+  const [session, setSession] = useState<SessionSummary | null>(null);
+  const [level, setLevel] = useState<LevelFilter>("all");
+  const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const logRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!resource.data) return;
+    setLines(resource.data.lines);
+    setSession(resource.data.session);
+  }, [resource.data]);
+
+  useEffect(() => {
+    setLines([]);
+    setSession(null);
+  }, [instance.id]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlistenLog: UnlistenFn | undefined;
+    let unlistenState: UnlistenFn | undefined;
+
+    onGameLog((event) => {
+      if (disposed || event.instanceId !== instance.id) return;
+      setLines((previous) => mergeLines(previous, event.lines));
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenLog = fn;
+      })
+      .catch(() => undefined);
+
+    onGameState((event) => {
+      if (disposed || event.instanceId !== instance.id) return;
+      if (event.state === "running" || event.state === "starting") {
+        setLines([]);
+        setSession({
+          sessionId: event.sessionId,
+          running: true,
+          startedAt: "",
+          exitCode: null,
+          stoppedByUser: false,
+          finishedAt: null,
+          crashAnalysis: null,
+        });
+        resource.reload();
+        return;
+      }
+      setSession((previous) => ({
+        sessionId: event.sessionId,
+        running: false,
+        startedAt: previous?.sessionId === event.sessionId ? previous.startedAt : "",
+        exitCode: event.exitCode ?? null,
+        stoppedByUser: Boolean(event.stoppedByUser),
+        finishedAt: previous?.finishedAt ?? null,
+        crashAnalysis: event.crashAnalysis ?? previous?.crashAnalysis ?? null,
+      }));
+      resource.reload();
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenState = fn;
+      })
+      .catch(() => undefined);
+
+    return () => {
+      disposed = true;
+      unlistenLog?.();
+      unlistenState?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instance.id]);
+
+  const filtered = useMemo(() => {
+    const normalized = deferredQuery.trim().toLowerCase();
+    return lines.filter((line) => {
+      if (level !== "all" && line.level !== level) return false;
+      if (normalized && !line.line.toLowerCase().includes(normalized)) return false;
+      return true;
+    });
+  }, [lines, level, deferredQuery]);
+
+  const visibleLines = useMemo(
+    () =>
+      filtered.length > MAX_RENDERED_LINES
+        ? filtered.slice(filtered.length - MAX_RENDERED_LINES)
+        : filtered,
+    [filtered],
+  );
+
+  useEffect(() => {
+    if (autoScroll && logRef.current) {
+      logRef.current.scrollTop = logRef.current.scrollHeight;
+    }
+  }, [visibleLines.length, autoScroll]);
+
+  const copyLines = async () => {
+    if (filtered.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(filtered.map((line) => line.line).join("\n"));
+      push({ tone: "success", title: "Лог скопирован", description: `Строк: ${filtered.length}.` });
+    } catch {
+      push({
+        tone: "error",
+        title: "Не удалось скопировать лог",
+        description: "Буфер обмена недоступен в этой среде.",
+      });
+    }
+  };
+
+  const clearLines = () => {
+    setLines([]);
+  };
+
+  const running = Boolean(session?.running) || instance.running;
+  const statusPill = running ? (
+    <StatusPill tone="success" pulse>
+      Игра запущена
+    </StatusPill>
+  ) : session?.stoppedByUser ? (
+    <StatusPill tone="neutral">Остановлено пользователем</StatusPill>
+  ) : session && session.exitCode !== null && session.exitCode !== undefined ? (
+    session.exitCode === 0 ? (
+      <StatusPill tone="success">Завершено с кодом 0</StatusPill>
+    ) : (
+      <StatusPill tone="danger">Завершено с кодом {session.exitCode}</StatusPill>
+    )
+  ) : (
+    <StatusPill tone="neutral">Игра не запущена</StatusPill>
+  );
+  const crash: CrashAnalysis | null = session?.crashAnalysis ?? null;
+  const truncated = filtered.length > visibleLines.length;
+
+  return (
+    <div className="space-y-5">
+      <Card className="p-5">
+        <CardHeader
+          icon={Terminal}
+          title="Консоль"
+          description="Вывод игры в реальном времени."
+          action={statusPill}
+        />
+
+        <div className="mt-5 flex flex-wrap items-center gap-2.5">
+          <div
+            role="group"
+            aria-label="Фильтр по уровню логов"
+            className="inline-flex rounded-xl border border-slate-800/80 bg-frost-bg/50 p-1"
+          >
+            {LEVELS.map((item) => {
+              const active = level === item.value;
+              return (
+                <button
+                  key={item.value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setLevel(item.value)}
+                  className={cn(
+                    "rounded-lg border px-2.5 py-1.5 font-mono text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70",
+                    active
+                      ? "border-sky-400/20 bg-sky-400/10 text-sky-300"
+                      : "border-transparent text-frost-muted hover:text-frost-text",
+                  )}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative min-w-[220px] flex-1 sm:max-w-sm">
+            <Search
+              className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-frost-muted"
+              strokeWidth={1.9}
+              aria-hidden="true"
+            />
+            <Input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Поиск по строкам лога"
+              className="h-9 pl-9 text-xs"
+              aria-label="Поиск по строкам лога"
+            />
+          </div>
+
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-pressed={autoScroll}
+              onClick={() => setAutoScroll((value) => !value)}
+              title="Автоматически прокручивать консоль к новым строкам"
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70",
+                autoScroll
+                  ? "border-sky-400/20 bg-sky-400/10 text-sky-300"
+                  : "border-slate-800/80 bg-frost-bg/40 text-frost-muted hover:text-frost-text",
+              )}
+            >
+              <ArrowDown className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+              Автопрокрутка
+            </button>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={Copy}
+              disabled={filtered.length === 0}
+              onClick={copyLines}
+            >
+              Копировать
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={Eraser}
+              disabled={lines.length === 0}
+              onClick={clearLines}
+            >
+              Очистить
+            </Button>
+          </div>
+        </div>
+
+        {filtered.length === 0 ? (
+          <div className="mt-4 flex h-[420px] items-center justify-center overflow-hidden rounded-xl border border-slate-800/80 bg-frost-bg/80">
+            <EmptyState
+              icon={Terminal}
+              title={lines.length > 0 ? "Нет строк по выбранному фильтру" : "Логов пока нет"}
+              description={
+                lines.length > 0
+                  ? "Измените уровень фильтра или поисковый запрос."
+                  : "Запустите игру — логи появятся здесь. При ошибке ниже появится разбор."
+              }
+              className="border-0 bg-transparent"
+            />
+          </div>
+        ) : (
+          <div
+            ref={logRef}
+            className="mt-4 h-[420px] overflow-y-auto rounded-xl border border-slate-800/80 bg-frost-bg/80 p-3.5 font-mono text-[12px] leading-relaxed"
+            role="log"
+            aria-live="off"
+            aria-label="Лог игры"
+          >
+            {truncated ? (
+              <div className="mb-2 rounded-lg border border-slate-800/70 bg-frost-bg/50 px-2.5 py-1.5 font-sans text-[11px] text-frost-muted">
+                Показаны последние {visibleLines.length} строк из {filtered.length}.
+              </div>
+            ) : null}
+            {visibleLines.map((line) => (
+              <LogRow key={line.seq} line={line} />
+            ))}
+          </div>
+        )}
+
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-frost-muted/70">
+          <span>Строк: {lines.length}</span>
+          <span>
+            {filtered.length > 0
+              ? `Показано: ${visibleLines.length} из ${filtered.length}`
+              : running
+                ? "Игра запущена — ожидание вывода"
+                : "Ожидание запуска игры"}
+          </span>
+        </div>
+      </Card>
+
+      {crash ? <CrashAnalysisCard analysis={crash} /> : null}
+    </div>
+  );
+}
+
+export function CrashAnalysisCard({ analysis }: { analysis: CrashAnalysis }) {
+  return (
+    <Card className="border-frost-danger/25 p-5">
+      <CardHeader
+        icon={AlertTriangle}
+        iconClassName="border-frost-danger/25 bg-frost-danger/10 text-frost-danger"
+        title={analysis.title}
+        description={analysis.summary}
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone="danger">{analysis.category}</Badge>
+            {analysis.exitCode !== null ? (
+              <Badge tone="neutral">Код выхода: {analysis.exitCode}</Badge>
+            ) : null}
+          </div>
+        }
+      />
+
+      <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
+        <div className="space-y-4">
+          {analysis.culpritMods.length > 0 ? (
+            <div>
+              <h3 className="text-xs font-medium uppercase tracking-wider text-frost-muted">
+                Подозреваемые моды
+              </h3>
+              <ul className="mt-2 space-y-2">
+                {analysis.culpritMods.map((mod) => (
+                  <li
+                    key={`${mod.name}-${mod.fileName ?? ""}`}
+                    className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-2.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-medium text-frost-text">{mod.name}</span>
+                      {mod.fileName ? (
+                        <span className="font-mono text-[11px] text-frost-muted">{mod.fileName}</span>
+                      ) : null}
+                    </div>
+                    <p className="mt-0.5 text-xs leading-relaxed text-frost-muted">{mod.reason}</p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          <div>
+            <h3 className="text-xs font-medium uppercase tracking-wider text-frost-muted">
+              Рекомендации
+            </h3>
+            <ul className="mt-2 list-inside list-disc space-y-1.5 text-[13px] leading-relaxed text-slate-200">
+              {analysis.recommendations.map((item, index) => (
+                <li key={index}>{item}</li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-frost-muted/70">
+            {analysis.reportPath ? (
+              <span className="break-all" title={analysis.reportPath}>
+                crash-report: <span className="font-mono">{analysis.reportPath}</span>
+              </span>
+            ) : null}
+            {analysis.logPath ? (
+              <span className="break-all" title={analysis.logPath}>
+                log: <span className="font-mono">{analysis.logPath}</span>
+              </span>
+            ) : null}
+            <span>Проанализировано: {formatDate(analysis.analyzedAt)}</span>
+          </div>
+        </div>
+
+        <div>
+          <h3 className="text-xs font-medium uppercase tracking-wider text-frost-muted">
+            Фрагменты отчёта
+          </h3>
+          <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-slate-800/80 bg-frost-bg/60 p-3.5 font-mono text-[11px] leading-relaxed text-frost-muted">
+            {analysis.evidence.length > 0 ? analysis.evidence.join("\n") : "Нет доступных фрагментов."}
+          </pre>
+        </div>
+      </div>
+    </Card>
+  );
+}

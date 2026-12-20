@@ -1,0 +1,51 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Frostborn",
+  "version": "0.1.0",
+  "identifier": "com.frostborn.launcher",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Frostborn",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true,
+        "center": true,
+        "theme": "Dark"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    }
+  },
+  "plugins": {
+    "shell": {
+      "open": "((https://(login\\.microsoftonline\\.com|www\\.microsoft\\.com|microsoft\\.com|ely\\.by|account\\.ely\\.by|modrinth\\.com|www\\.modrinth\\.com|curseforge\\.com|www\\.curseforge\\.com|github\\.com|adoptium\\.net|www\\.adoptium\\.net|cloudflare\\.com|www\\.cloudflare\\.com)(/[^\\s\"'<>]*)?)|(([A-Za-z]:[\\\\/]|/)[^\\x00-\\x1f\"'<>]+))"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Frostborn",
+    "copyright": "Copyright © 2026 Frostborn",
+    "category": "Game",
+    "shortDescription": "Frostborn — морозный Minecraft-лаунчер",
+    "longDescription": "Frostborn — быстрый и надёжный лаунчер Minecraft для Windows, Linux и macOS: сборки, моды, каталог контента, резервные копии миров и P2P-раздача.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

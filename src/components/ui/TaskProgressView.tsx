@@ -1,0 +1,101 @@
+import { XCircle } from "lucide-react";
+
+import { cn, formatBytes } from "../../lib/format";
+import type { TaskProgress } from "../../lib/types";
+import { Button } from "./Button";
+import { ProgressBar } from "./Feedback";
+
+export function taskStageLabel(stage: string): string {
+  switch (stage) {
+    case "starting":
+      return "Подготовка";
+    case "resolving":
+      return "Получение данных";
+    case "preparing":
+      return "Подготовка";
+    case "downloading":
+    case "syncing":
+      return "Загрузка";
+    case "verifying":
+      return "Проверка";
+    case "extracting":
+      return "Распаковка";
+    case "installing":
+      return "Установка";
+    case "backup":
+    case "backing_up":
+      return "Резервное копирование";
+    case "done":
+      return "Готово";
+    case "error":
+      return "Ошибка";
+    case "cancelled":
+      return "Отменено";
+    default:
+      return stage;
+  }
+}
+
+export interface TaskProgressViewProps {
+  task: TaskProgress;
+  onCancel?: () => void;
+  cancelling?: boolean;
+  className?: string;
+}
+
+/** Компактная карточка прогресса длительной операции. */
+export function TaskProgressView({ task, onCancel, cancelling = false, className }: TaskProgressViewProps) {
+  const active = !["done", "error", "cancelled"].includes(task.stage);
+  const percent = task.percent;
+  const bytes =
+    task.bytesDone !== null && task.bytesTotal !== null
+      ? `${formatBytes(task.bytesDone)} из ${formatBytes(task.bytesTotal)}`
+      : null;
+
+  return (
+    <div className={cn("rounded-xl border border-slate-800/80 bg-frost-bg/40 px-4 py-3.5", className)}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="truncate text-sm font-medium text-frost-text">{task.label}</div>
+          <div className="mt-0.5 text-xs text-frost-muted">
+            {taskStageLabel(task.stage)}
+            {task.message ? ` · ${task.message}` : ""}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {percent !== null ? (
+            <span className="font-mono text-xs text-sky-300">{Math.round(percent)}%</span>
+          ) : null}
+          {onCancel && active ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={XCircle}
+              loading={cancelling}
+              onClick={onCancel}
+              title="Отменить задачу"
+            >
+              Отменить
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      <ProgressBar
+        className="mt-3"
+        value={percent ?? 0}
+        indeterminate={percent === null && active}
+        label={`${task.label}: ${taskStageLabel(task.stage)}`}
+      />
+      {(bytes || (task.total !== null && task.total > 0)) && active ? (
+        <div className="mt-1.5 flex flex-wrap justify-between gap-2 font-mono text-[11px] text-frost-muted/75">
+          <span>
+            {task.total !== null && task.total > 0
+              ? `${Math.min(task.current, task.total)} / ${task.total}`
+              : ""}
+          </span>
+          <span>{bytes ?? ""}</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
