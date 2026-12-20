@@ -346,6 +346,26 @@ pub async fn catalog_import_modpack(
 }
 
 #[tauri::command]
+pub async fn catalog_install_modpack(
+    source: CatalogSource,
+    project_id: String,
+    version_id: String,
+    name_override: Option<String>,
+    task_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<InstanceDetailDto, AppError> {
+    modpack::catalog_install_modpack(
+        &state,
+        source,
+        &project_id,
+        &version_id,
+        name_override,
+        task_id,
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn catalog_list_installed(
     instance_id: String,
     state: State<'_, AppState>,

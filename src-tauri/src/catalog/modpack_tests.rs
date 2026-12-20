@@ -274,3 +274,95 @@ async fn imports_mrpack_from_local_http_and_rolls_back_on_hash_error() {
     assert_eq!(instances::list_instances(&env.state).await.unwrap().instances.len(), after);
     let _ = fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn downloads_catalog_modpack_version_verifies_hash_and_cleans_temp() {
+    use axum::routing::get;
+    use axum::Router;
+    let root = temp_root("catalog");
+    let pack_path = root.join("source.mrpack");
+    let index = serde_json::json!({
+        "formatVersion": 1,
+        "game": "minecraft",
+        "name": "Catalog Pack",
+        "dependencies": {"minecraft": "1.21.1"},
+        "files": []
+    });
+    write_zip(
+        &pack_path,
+        &[
+            ("modrinth.index.json", index.to_string().as_bytes()),
+            ("overrides/config/options.txt", b"lang:ru_ru"),
+        ],
+    );
+    let archive = fs::read(&pack_path).unwrap();
+    let archive_for_route = archive.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/pack.mrpack",
+        get(move || {
+            let data = archive_for_route.clone();
+            async move {
+                axum::response::Response::new(axum::body::Body::from(data))
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let env = TestEnv::new();
+    let version = CatalogVersion {
+        source: CatalogSource::Modrinth,
+        project_id: "catalog-pack".into(),
+        id: "ver-1".into(),
+        name: "Catalog Pack 1.0".into(),
+        version_number: "1.0".into(),
+        version_type: "release".into(),
+        game_versions: vec!["1.21.1".into()],
+        loaders: vec!["fabric".into()],
+        date_published: None,
+        downloads: 10,
+        file: crate::catalog::CatalogVersionFile {
+            url: format!("http://{addr}/pack.mrpack"),
+            filename: "catalog-pack.mrpack".into(),
+            sha1: Some(sha1_hex(&archive)),
+            sha512: None,
+            size: Some(archive.len() as u64),
+        },
+        dependencies: Vec::new(),
+    };
+    let (task_id, reporter) = begin_task(&env.state, None, "modpack", "test").unwrap();
+    let detail = install_modpack_version(&env.state, &version, None, &reporter)
+        .await
+        .expect("install from catalog version");
+    env.state.finish_task(&task_id);
+    assert_eq!(detail.instance.name, "Catalog Pack");
+    assert_eq!(detail.instance.source.kind, SourceKind::Modpack);
+    let game_dir = game_dir_for_instance(&env.state.paths, &detail.instance.id).unwrap();
+    assert_eq!(fs::read(game_dir.join("config/options.txt")).unwrap(), b"lang:ru_ru");
+    let cache_dir = env.state.paths.cache_dir.join("modpacks");
+    let leftovers: Vec<_> = fs::read_dir(&cache_dir)
+        .map(|entries| entries.flatten().collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "temporary modpack archive must be removed");
+
+    // Неверный SHA-1: ошибка, новая сборка не создаётся, временный архив удалён.
+    let mut bad = version.clone();
+    bad.file.sha1 = Some("0".repeat(40));
+    let before = instances::list_instances(&env.state).await.unwrap().instances.len();
+    let (task_id, reporter) = begin_task(&env.state, None, "modpack", "test-bad").unwrap();
+    let err = install_modpack_version(&env.state, &bad, None, &reporter)
+        .await
+        .expect_err("hash mismatch");
+    env.state.finish_task(&task_id);
+    assert_eq!(err.code(), "HASH_MISMATCH");
+    let after = instances::list_instances(&env.state).await.unwrap().instances.len();
+    assert_eq!(after, before);
+    let leftovers: Vec<_> = fs::read_dir(&cache_dir)
+        .map(|entries| entries.flatten().collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "failed download must be removed");
+    let _ = fs::remove_dir_all(root);
+}

@@ -226,6 +226,20 @@ export const api = {
       nameOverride: nameOverride ?? null,
       taskId: taskId ?? null,
     }),
+  catalogInstallModpack: (
+    source: CatalogSource,
+    projectId: string,
+    versionId: string,
+    nameOverride?: string | null,
+    taskId?: string,
+  ): Promise<InstanceDetail> =>
+    invoke<InstanceDetail>("catalog_install_modpack", {
+      source,
+      projectId,
+      versionId,
+      nameOverride: nameOverride ?? null,
+      taskId: taskId ?? null,
+    }),
   catalogListInstalled: (instanceId: string): Promise<InstalledFile[]> =>
     invoke<InstalledFile[]>("catalog_list_installed", { instanceId }),
   catalogSetFileEnabled: (

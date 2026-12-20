@@ -80,6 +80,7 @@ pub fn run() {
             catalog::commands::catalog_get_icon,
             catalog::commands::catalog_install,
             catalog::commands::catalog_import_modpack,
+            catalog::commands::catalog_install_modpack,
             catalog::commands::catalog_list_installed,
             catalog::commands::catalog_set_file_enabled,
             catalog::commands::catalog_delete_file,

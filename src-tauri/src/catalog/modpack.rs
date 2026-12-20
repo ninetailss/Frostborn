@@ -2,20 +2,23 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::catalog::curseforge;
 use crate::catalog::install::staging_dir_for;
+use crate::catalog::modrinth;
 use crate::catalog::{
-    sanitize_download_filename, validate_game_relative_path, MODPACK_MAX_ENTRIES,
-    MODPACK_MAX_TOTAL_BYTES,
+    sanitize_download_filename, validate_game_relative_path, CatalogSource, CatalogVersion,
+    MODPACK_MAX_ENTRIES, MODPACK_MAX_TOTAL_BYTES,
 };
 use crate::core::habits::{self, HabitTrigger};
 use crate::core::instances::{
     self, CreateInstanceInput, Instance, InstanceSource, LoaderInfo, LoaderKind, SourceKind,
 };
-use crate::core::progress::begin_task;
+use crate::core::progress::{begin_task, TaskReporter};
 use crate::core::storage;
 use crate::core::time::now_rfc3339;
 use crate::error::AppError;
@@ -669,161 +672,7 @@ pub async fn catalog_import_modpack(
         if file_path.trim().is_empty() || !source_path.is_file() {
             return Err(invalid("Файл модпака не найден."));
         }
-        reporter.set_stage("resolving", Some("Чтение манифеста модпака…"));
-        let source_for_plan = source_path.clone();
-        let plan = tokio::task::spawn_blocking(move || build_pack_plan(&source_for_plan))
-            .await
-            .map_err(|err| AppError::internal(format!("Ошибка чтения модпака: {err}")))??;
-        reporter.check_cancelled()?;
-
-        let api_key = state.config.read().await.curseforge_api_key.clone();
-        if plan.format == ModpackFormat::Curseforge && api_key.trim().is_empty() {
-            return Err(AppError::coded(
-                "CURSEFORGE_KEY_MISSING",
-                "Импорт CurseForge-модпака требует API key CurseForge. Укажите ключ в «Общих настройках».",
-            ));
-        }
-        let files = if plan.format == ModpackFormat::Curseforge {
-            reporter.set_stage("resolving", Some("Получение файлов модпака из CurseForge API…"));
-            resolve_cf_files(state, &api_key, &plan.cf_required_files).await?
-        } else {
-            plan.files.clone()
-        };
-        reporter.check_cancelled()?;
-
-        let raw_name = name_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| sanitize_pack_instance_name(&plan.name));
-        let name = if name_override.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_some() {
-            instances::validate_instance_name(&raw_name)?
-        } else {
-            instances::validate_instance_name(&sanitize_pack_instance_name(&raw_name))?
-        };
-
-        let mut loader_version = plan.loader_version.clone();
-        if plan.loader_kind != LoaderKind::Vanilla && loader_version.is_none() {
-            let list = loaders::list_loader_versions(state, plan.loader_kind, &plan.mc_version).await?;
-            loader_version = list.versions.first().map(|item| item.version.clone());
-            if loader_version.is_none() {
-                return Err(AppError::coded(
-                    "LOADER_NOT_FOUND",
-                    format!(
-                        "Не найдено доступных версий загрузчика для Minecraft {}.",
-                        plan.mc_version
-                    ),
-                ));
-            }
-        }
-
-        reporter.set_stage("loader", Some("Создание сборки и установка загрузчика…"));
-        let created = instances::create_instance(
-            state,
-            CreateInstanceInput {
-                name,
-                minecraft_version: plan.mc_version.clone(),
-                loader_kind: Some(plan.loader_kind),
-                loader_version,
-                task_id: None,
-            },
-        )
-        .await?;
-        let instance_id = created.instance.id.clone();
-        let uuid = parse_instance_id(&instance_id)?;
-
-        let content_result: Result<(), AppError> = async {
-            let _guard = state.try_lock_instance(&uuid)?;
-            let game_dir = game_dir_for_instance(&state.paths, &instance_id)?;
-            let staging_dir = staging_dir_for(&game_dir, &task_id);
-
-            if !files.is_empty() {
-                reporter.set_stage("downloading", Some("Скачивание файлов модпака…"));
-                let mut jobs = Vec::with_capacity(files.len());
-                for file in &files {
-                    let staged = staging_dir.join(&file.dest_rel);
-                    let display = file
-                        .dest_rel
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "file".to_string());
-                    jobs.push(DownloadJob {
-                        url: file.url.clone(),
-                        destination: staged,
-                        sha1: file.sha1.clone(),
-                        sha256: None,
-                        sha512: file.sha512.clone(),
-                        size: file.size,
-                        label: Some(display),
-                    });
-                }
-                let download_result = download_jobs(&state.http, &reporter, jobs, 6).await;
-                if let Err(err) = download_result {
-                    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-                    return Err(err);
-                }
-                reporter.check_cancelled()?;
-                reporter.set_stage("verifying", Some("Перенос проверенных файлов в сборку…"));
-                for file in &files {
-                    let staged = staging_dir.join(&file.dest_rel);
-                    let dest = game_dir.join(&file.dest_rel);
-                    if let Some(parent) = dest.parent() {
-                        tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                            AppError::storage_io(
-                                "Не удалось создать каталог модпака.",
-                                Some(err.to_string()),
-                            )
-                        })?;
-                    }
-                    if dest.exists() {
-                        let _ = tokio::fs::remove_file(&dest).await;
-                    }
-                    if let Err(err) = tokio::fs::rename(&staged, &dest).await {
-                        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-                        return Err(AppError::storage_io(
-                            "Не удалось перенести файл модпака в сборку.",
-                            Some(format!("{}: {err}", dest.display())),
-                        ));
-                    }
-                }
-                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-            }
-            reporter.check_cancelled()?;
-
-            reporter.set_stage("extracting", Some("Распаковка overrides…"));
-            let zip_clone = source_path.clone();
-            let game_clone = game_dir.clone();
-            let overrides = plan.overrides.clone();
-            let overrides_extracted = tokio::task::spawn_blocking(move || {
-                extract_overrides_sync(&zip_clone, &game_clone, &overrides)
-            })
-            .await
-            .map_err(|err| AppError::internal(format!("Ошибка распаковки overrides: {err}")))??;
-            reporter.check_cancelled()?;
-
-            reporter.set_stage("habits", Some("Применение «Моих привычек»…"));
-            persist_modpack_metadata(
-                state,
-                &instance_id,
-                &plan,
-                &source_path,
-                files.len(),
-                overrides_extracted,
-            )
-            .await?;
-            habits::apply_for_new_game_dir(state, &game_dir, HabitTrigger::Create)?;
-            Ok(())
-        }
-        .await;
-
-        if let Err(err) = content_result {
-            let _ = instances::delete_instance(state, &instance_id).await;
-            state.data_changed(entities::INSTANCES, None);
-            return Err(err);
-        }
-        state.data_changed(entities::INSTANCES, Some(&instance_id));
-        instances::get_instance(state, &instance_id).await
+        import_modpack_from_path(state, &source_path, name_override, &reporter).await
     }
     .await;
     match &result {
@@ -838,6 +687,270 @@ pub async fn catalog_import_modpack(
     }
     state.finish_task(&task_id);
     result
+}
+
+/// Скачивает модпак из каталога (Modrinth/CurseForge) и устанавливает его как новую сборку.
+pub async fn catalog_install_modpack(
+    state: &AppState,
+    source: CatalogSource,
+    project_id: &str,
+    version_id: &str,
+    name_override: Option<String>,
+    task_id: Option<String>,
+) -> Result<instances::InstanceDetailDto, AppError> {
+    let (task_id, reporter) = begin_task(state, task_id, "modpack", "Установка модпака")?;
+    let result = async {
+        let project_id = project_id.trim();
+        let version_id = version_id.trim();
+        if project_id.is_empty() || version_id.is_empty() {
+            return Err(AppError::invalid_input("Не указан проект или версия модпака."));
+        }
+        reporter.set_stage("resolving", Some("Получение данных модпака…"));
+        let version = match source {
+            CatalogSource::Modrinth => {
+                let version = modrinth::get_version(&state.http, version_id).await?;
+                if version.project_id != project_id {
+                    return Err(invalid("Выбранная версия не принадлежит этому модпаку."));
+                }
+                version
+            }
+            CatalogSource::Curseforge => {
+                let api_key = state.config.read().await.curseforge_api_key.clone();
+                if api_key.trim().is_empty() {
+                    return Err(AppError::coded(
+                        "CURSEFORGE_KEY_MISSING",
+                        "Для установки модпака CurseForge нужен API key в «Общих настройках».",
+                    ));
+                }
+                let version = curseforge::get_file(&state.http, &api_key, project_id, version_id)
+                    .await?;
+                if version.project_id != project_id {
+                    return Err(invalid("Выбранный файл не принадлежит этому модпаку."));
+                }
+                version
+            }
+        };
+        reporter.check_cancelled()?;
+
+        install_modpack_version(state, &version, name_override, &reporter).await
+    }
+    .await;
+    match &result {
+        Ok(detail) => reporter.finish_ok(Some(&format!("Модпак «{}» установлен.", detail.instance.name))),
+        Err(err) => {
+            if err.code() == "TASK_CANCELLED" {
+                reporter.finish_cancelled();
+            } else {
+                reporter.finish_error(&err.to_string());
+            }
+        }
+    }
+    state.finish_task(&task_id);
+    result
+}
+
+async fn install_modpack_version(
+    state: &AppState,
+    version: &CatalogVersion,
+    name_override: Option<String>,
+    reporter: &Arc<TaskReporter>,
+) -> Result<instances::InstanceDetailDto, AppError> {
+    reporter.check_cancelled()?;
+    let filename = sanitize_download_filename(&version.file.filename)?;
+    let temp_dir = state.paths.cache_dir.join("modpacks");
+    tokio::fs::create_dir_all(&temp_dir).await.map_err(|err| {
+        AppError::storage_io(
+            "Не удалось создать временный каталог для модпака.",
+            Some(err.to_string()),
+        )
+    })?;
+    let temp_path = temp_dir.join(format!("{}-{}", Uuid::new_v4().simple(), filename));
+    let job = DownloadJob {
+        url: version.file.url.clone(),
+        destination: temp_path.clone(),
+        sha1: version.file.sha1.clone(),
+        sha256: None,
+        sha512: version.file.sha512.clone(),
+        size: version.file.size,
+        label: Some(version.file.filename.clone()),
+    };
+    reporter.set_stage("downloading", Some("Скачивание модпака…"));
+    let download_result = download_jobs(&state.http, reporter, vec![job], 1).await;
+    let install_result = match download_result {
+        Ok(_) => {
+            reporter.check_cancelled()?;
+            import_modpack_from_path(state, &temp_path, name_override, reporter).await
+        }
+        Err(err) => Err(err),
+    };
+    let _ = tokio::fs::remove_file(&temp_path).await;
+    install_result
+}
+
+async fn import_modpack_from_path(
+    state: &AppState,
+    source_path: &Path,
+    name_override: Option<String>,
+    reporter: &Arc<TaskReporter>,
+) -> Result<instances::InstanceDetailDto, AppError> {
+    if !source_path.is_file() {
+        return Err(invalid("Файл модпака не найден."));
+    }
+    reporter.set_stage("resolving", Some("Чтение манифеста модпака…"));
+    let source_for_plan = source_path.to_path_buf();
+    let plan = tokio::task::spawn_blocking(move || build_pack_plan(&source_for_plan))
+        .await
+        .map_err(|err| AppError::internal(format!("Ошибка чтения модпака: {err}")))??;
+    reporter.check_cancelled()?;
+
+    let api_key = state.config.read().await.curseforge_api_key.clone();
+    if plan.format == ModpackFormat::Curseforge && api_key.trim().is_empty() {
+        return Err(AppError::coded(
+            "CURSEFORGE_KEY_MISSING",
+            "Импорт CurseForge-модпака требует API key CurseForge. Укажите ключ в «Общих настройках».",
+        ));
+    }
+    let files = if plan.format == ModpackFormat::Curseforge {
+        reporter.set_stage("resolving", Some("Получение файлов модпака из CurseForge API…"));
+        resolve_cf_files(state, &api_key, &plan.cf_required_files).await?
+    } else {
+        plan.files.clone()
+    };
+    reporter.check_cancelled()?;
+
+    let raw_name = name_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| sanitize_pack_instance_name(&plan.name));
+    let name = if name_override.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_some() {
+        instances::validate_instance_name(&raw_name)?
+    } else {
+        instances::validate_instance_name(&sanitize_pack_instance_name(&raw_name))?
+    };
+
+    let mut loader_version = plan.loader_version.clone();
+    if plan.loader_kind != LoaderKind::Vanilla && loader_version.is_none() {
+        let list = loaders::list_loader_versions(state, plan.loader_kind, &plan.mc_version).await?;
+        loader_version = list.versions.first().map(|item| item.version.clone());
+        if loader_version.is_none() {
+            return Err(AppError::coded(
+                "LOADER_NOT_FOUND",
+                format!(
+                    "Не найдено доступных версий загрузчика для Minecraft {}.",
+                    plan.mc_version
+                ),
+            ));
+        }
+    }
+
+    reporter.set_stage("loader", Some("Создание сборки и установка загрузчика…"));
+    let created = instances::create_instance(
+        state,
+        CreateInstanceInput {
+            name,
+            minecraft_version: plan.mc_version.clone(),
+            loader_kind: Some(plan.loader_kind),
+            loader_version,
+            task_id: None,
+        },
+    )
+    .await?;
+    let instance_id = created.instance.id.clone();
+    let uuid = parse_instance_id(&instance_id)?;
+
+    let content_result: Result<(), AppError> = async {
+        let _guard = state.try_lock_instance(&uuid)?;
+        let game_dir = game_dir_for_instance(&state.paths, &instance_id)?;
+        let staging_dir = staging_dir_for(&game_dir, reporter.task_id());
+
+        if !files.is_empty() {
+            reporter.set_stage("downloading", Some("Скачивание файлов модпака…"));
+            let mut jobs = Vec::with_capacity(files.len());
+            for file in &files {
+                let staged = staging_dir.join(&file.dest_rel);
+                let display = file
+                    .dest_rel
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_string());
+                jobs.push(DownloadJob {
+                    url: file.url.clone(),
+                    destination: staged,
+                    sha1: file.sha1.clone(),
+                    sha256: None,
+                    sha512: file.sha512.clone(),
+                    size: file.size,
+                    label: Some(display),
+                });
+            }
+            let download_result = download_jobs(&state.http, reporter, jobs, 6).await;
+            if let Err(err) = download_result {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                return Err(err);
+            }
+            reporter.check_cancelled()?;
+            reporter.set_stage("verifying", Some("Перенос проверенных файлов в сборку…"));
+            for file in &files {
+                let staged = staging_dir.join(&file.dest_rel);
+                let dest = game_dir.join(&file.dest_rel);
+                if let Some(parent) = dest.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                        AppError::storage_io(
+                            "Не удалось создать каталог модпака.",
+                            Some(err.to_string()),
+                        )
+                    })?;
+                }
+                if dest.exists() {
+                    let _ = tokio::fs::remove_file(&dest).await;
+                }
+                if let Err(err) = tokio::fs::rename(&staged, &dest).await {
+                    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                    return Err(AppError::storage_io(
+                        "Не удалось перенести файл модпака в сборку.",
+                        Some(format!("{}: {err}", dest.display())),
+                    ));
+                }
+            }
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        }
+        reporter.check_cancelled()?;
+
+        reporter.set_stage("extracting", Some("Распаковка overrides…"));
+        let zip_clone = source_path.to_path_buf();
+        let game_clone = game_dir.clone();
+        let overrides = plan.overrides.clone();
+        let overrides_extracted = tokio::task::spawn_blocking(move || {
+            extract_overrides_sync(&zip_clone, &game_clone, &overrides)
+        })
+        .await
+        .map_err(|err| AppError::internal(format!("Ошибка распаковки overrides: {err}")))??;
+        reporter.check_cancelled()?;
+
+        reporter.set_stage("habits", Some("Применение «Моих привычек»…"));
+        persist_modpack_metadata(
+            state,
+            &instance_id,
+            &plan,
+            source_path,
+            files.len(),
+            overrides_extracted,
+        )
+        .await?;
+        habits::apply_for_new_game_dir(state, &game_dir, HabitTrigger::Create)?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = content_result {
+        let _ = instances::delete_instance(state, &instance_id).await;
+        state.data_changed(entities::INSTANCES, None);
+        return Err(err);
+    }
+    state.data_changed(entities::INSTANCES, Some(&instance_id));
+    instances::get_instance(state, &instance_id).await
 }
 
 #[cfg(test)]

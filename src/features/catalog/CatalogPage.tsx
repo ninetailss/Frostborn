@@ -26,7 +26,7 @@ import { Tabs, type TabItem } from "../../components/ui/Tabs";
 import { useToast } from "../../components/ui/Toast";
 import { useDataChanged } from "../../hooks/useDataChanged";
 import { useResource } from "../../hooks/useResource";
-import { cn, formatCompact, loaderLabel, pluralize } from "../../lib/format";
+import { cn, formatCompact, pluralize } from "../../lib/format";
 import { api, toAppError } from "../../lib/ipc";
 import type {
   CatalogProjectSummary,
@@ -213,6 +213,7 @@ export function CatalogPage() {
   }, [queryInstance]);
 
   useEffect(() => {
+    if (activeTab === "modpacks") return;
     if (instances.length === 0) return;
     if (instanceId && !instances.some((instance) => instance.id === instanceId)) {
       setInstanceId(instances[0].id);
@@ -222,7 +223,18 @@ export function CatalogPage() {
     if (!instanceId && !instanceTouched) {
       setInstanceId(instances[0].id);
     }
-  }, [instances, instanceId, instanceTouched]);
+  }, [instances, instanceId, instanceTouched, activeTab]);
+
+  const handleTabChange = (next: CatalogTab) => {
+    setActiveTab(next);
+    if (next === "modpacks") {
+      setInstanceId("");
+      setInstanceTouched(false);
+    } else if (!instanceId && instances.length > 0) {
+      setInstanceId(instances[0].id);
+      setInstanceTouched(false);
+    }
+  };
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -377,13 +389,13 @@ export function CatalogPage() {
           <Tabs
             tabs={CATALOG_TABS}
             value={activeTab}
-            onChange={setActiveTab}
+            onChange={handleTabChange}
             ariaLabel="Типы контента каталога"
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 border-b border-slate-800/60 px-5 py-4">
-          <div className="relative min-w-[220px] flex-1 sm:max-w-md">
+        <div className="flex flex-wrap items-center gap-2.5 border-b border-slate-800/60 px-5 py-3.5">
+          <div className="relative min-w-[200px] flex-1 sm:max-w-md">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-frost-muted/70"
               strokeWidth={1.9}
@@ -398,51 +410,40 @@ export function CatalogPage() {
             />
           </div>
           <Select
-            value={instanceId}
-            onChange={(event) => {
-              setInstanceId(event.target.value);
-              setInstanceTouched(true);
-            }}
-            aria-label="Целевая сборка"
-            title="Целевая сборка"
-            className="w-full sm:w-60"
-          >
-            {instances.length === 0 ? (
-              <option value="">Сборки ещё не созданы</option>
-            ) : (
-              <>
-                <option value="">Без привязки к сборке</option>
-                {instances.map((instance) => (
-                  <option key={instance.id} value={instance.id}>
-                    {instance.name} · {instance.minecraftVersion} · {loaderLabel(instance.loader.kind)}
-                  </option>
-                ))}
-              </>
-            )}
-          </Select>
-          <Select
             value={sourceFilter}
             onChange={(event) =>
               setSourceFilter(event.target.value as "all" | "modrinth" | "curseforge")
             }
             aria-label="Источник контента"
-            title="Фильтр источников контента"
-            className="w-full sm:w-44"
+            title="Источник контента"
+            className="w-40 shrink-0"
           >
             <option value="all">Все источники</option>
             <option value="modrinth">Modrinth</option>
             <option value="curseforge" disabled={cfStatus ? !cfStatus.enabled : false}>
-              CurseForge{cfStatus && !cfStatus.enabled ? " (недоступен)" : ""}
+              CurseForge{cfStatus && !cfStatus.enabled ? " (нет)" : ""}
             </option>
           </Select>
-          {targetInstance ? (
-            <span className="ml-auto hidden text-xs text-frost-muted/80 lg:inline">
-              Фильтр: Minecraft {targetInstance.minecraftVersion}
-              {["mod", "modpack"].includes(contentType)
-                ? ` · ${loaderLabel(targetInstance.loader.kind)}`
-                : ""}
-            </span>
-          ) : null}
+          <label className="ml-auto flex items-center gap-2 text-[11px] text-frost-muted/80">
+            <span className="hidden shrink-0 sm:inline">Сборка:</span>
+            <Select
+              value={instanceId}
+              onChange={(event) => {
+                setInstanceId(event.target.value);
+                setInstanceTouched(true);
+              }}
+              aria-label="Фильтр по сборке"
+              title="Необязательный фильтр по версии Minecraft и загрузчику сборки"
+              className="w-40 sm:w-44"
+            >
+              <option value="">Без привязки</option>
+              {instances.map((instance) => (
+                <option key={instance.id} value={instance.id}>
+                  {instance.name} · {instance.minecraftVersion}
+                </option>
+              ))}
+            </Select>
+          </label>
         </div>
 
         <div className="p-5 sm:p-6">
@@ -548,7 +549,7 @@ export function CatalogPage() {
         targetInstance={targetInstance}
         onClose={() => setSelectedProject(null)}
         onInstalled={() => undefined}
-        onRequestImport={() => void handlePickModpack()}
+        onModpackInstalled={(created) => navigate(`/instances/${created.id}`)}
       />
 
       {importingPath ? (
