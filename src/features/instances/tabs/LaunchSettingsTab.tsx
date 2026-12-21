@@ -267,8 +267,7 @@ export function LaunchSettingsTab({ instance, onUpdated, onDirtyChange }: Launch
       if (error.code === "TASK_CANCELLED") {
         push({ tone: "info", title: "Установка загрузчика отменена" });
       } else {
-        const message = error.details ? `${error.message} (${error.details})` : error.message;
-        setLoaderError(message);
+        setLoaderError(error.message);
         push({ tone: "error", title: "Не удалось установить загрузчик", description: error.message });
       }
     } finally {

@@ -104,6 +104,7 @@ export function ProjectModal({
   const [installing, setInstalling] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorDetails, setErrorDetails] = useState<string | null>(null);
 
   const isModpack = project?.contentType === "modpack";
   const detailsResource = useResource<CatalogProjectDetails | null>(
@@ -132,6 +133,7 @@ export function ProjectModal({
     setInstallTaskId(null);
     setCancelling(false);
     setError(null);
+    setErrorDetails(null);
   }, [project?.source, project?.id, project?.contentType]);
 
   const versions = versionsResource.data ?? [];
@@ -188,6 +190,7 @@ export function ProjectModal({
     setInstallTaskId(nextTaskId);
     setCancelling(false);
     setError(null);
+    setErrorDetails(null);
     try {
       if (isModpack) {
         const created = await api.catalogInstallModpack(
@@ -237,13 +240,9 @@ export function ProjectModal({
             : "Установка отменена. Целевые каталоги не изменены.",
         );
       } else {
-        const message = appError.details ? `${appError.message} (${appError.details})` : appError.message;
-        setError(message);
-        push({
-          tone: "error",
-          title: isModpack ? "Не удалось установить модпак" : "Не удалось установить контент",
-          description: appError.message,
-        });
+        // Показываем понятный текст; технические подробности — под спойлером.
+        setError(appError.message);
+        setErrorDetails(appError.details ?? null);
       }
     } finally {
       setInstalling(false);
@@ -298,13 +297,15 @@ export function ProjectModal({
             disabled={installDisabled}
             onClick={() => void handleInstall()}
           >
-            {isModpack
-              ? "Установить"
-              : targetInstance
-                ? `Установить в «${targetInstance.name}»`
-                : hasInstances
-                  ? "Выберите сборку в каталоге"
-                  : "Нет сборок"}
+            {error
+              ? "Повторить установку"
+              : isModpack
+                ? "Установить"
+                : targetInstance
+                  ? `Установить в «${targetInstance.name}»`
+                  : hasInstances
+                    ? "Выберите сборку в каталоге"
+                    : "Нет сборок"}
           </Button>
         </>
       }
@@ -530,9 +531,27 @@ export function ProjectModal({
         {error ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
+            className="space-y-3 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
-            {error}
+            <div className="break-words">{error}</div>
+            {errorDetails ? (
+              <details className="text-xs text-frost-danger/80">
+                <summary className="cursor-pointer select-none rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70">
+                  Технические подробности
+                </summary>
+                <div className="mt-1 break-all font-mono leading-relaxed">{errorDetails}</div>
+              </details>
+            ) : null}
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={RefreshCw}
+              loading={installing}
+              disabled={installDisabled}
+              onClick={() => void handleInstall()}
+            >
+              Повторить
+            </Button>
           </div>
         ) : null}
       </div>

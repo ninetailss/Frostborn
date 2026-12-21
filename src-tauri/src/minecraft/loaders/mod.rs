@@ -77,39 +77,187 @@ pub fn parse_sha1_text(body: &str) -> Option<String> {
 }
 
 /// Загружает SHA-1 артефакта из `<url>.sha1` или заголовка `X-Checksum-Sha1`.
-async fn fetch_sha1_checksum(
+/// Результат проверки контрольной суммы инсталлятора загрузчика.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallerChecksum {
+    Sha1(String),
+    Sha256(String),
+}
+
+const CHECKSUM_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+
+fn parse_sha256_text(body: &str) -> Option<String> {
+    let token = body.split_whitespace().next()?;
+    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn parse_sha1_body(body: &str) -> Option<String> {
+    parse_sha1_text(body)
+}
+
+fn installer_host(artifact_url: &str) -> String {
+    url::Url::parse(artifact_url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_else(|| "сервер загрузки".to_string())
+}
+
+fn server_unreachable_error(label: &str, artifact_url: &str, details: impl Into<String>) -> AppError {
+    let host = installer_host(artifact_url);
+    AppError::coded_details(
+        "LOADER_SERVER_UNREACHABLE",
+        format!(
+            "Сервер загрузки {label} недоступен ({host}). Проверьте подключение к интернету или VPN и нажмите «Повторить»."
+        ),
+        details,
+    )
+}
+
+enum SidecarResult {
+    Found(String),
+    NotFound,
+    NetworkFailed(String),
+}
+
+async fn fetch_sidecar(
+    http: &reqwest::Client,
+    url: &str,
+    parse: fn(&str) -> Option<String>,
+    attempts: u32,
+) -> (SidecarResult, bool) {
+    let attempts = attempts.max(1);
+    let mut last_error = String::new();
+    for attempt in 1..=attempts {
+        match http
+            .get(url)
+            .timeout(CHECKSUM_REQUEST_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    if let Ok(body) = response.text().await {
+                        if let Some(token) = parse(&body) {
+                            return (SidecarResult::Found(token), true);
+                        }
+                    }
+                    // Сервер ответил, но формат файла неожиданный — пробуем другой источник.
+                    return (SidecarResult::NotFound, true);
+                }
+                if status.is_server_error() && attempt < attempts {
+                    tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                    continue;
+                }
+                return (SidecarResult::NotFound, true);
+            }
+            Err(err) => {
+                last_error = err.to_string();
+                if attempt < attempts {
+                    tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                }
+            }
+        }
+    }
+    (SidecarResult::NetworkFailed(last_error), false)
+}
+
+async fn fetch_head_checksum(
+    http: &reqwest::Client,
+    artifact_url: &str,
+) -> Option<InstallerChecksum> {
+    let response = http
+        .head(artifact_url)
+        .timeout(CHECKSUM_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    if let Some(value) = response
+        .headers()
+        .get("x-checksum-sha1")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_sha1_body)
+    {
+        return Some(InstallerChecksum::Sha1(value));
+    }
+    if let Some(value) = response
+        .headers()
+        .get("x-checksum-sha256")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_sha256_text)
+    {
+        return Some(InstallerChecksum::Sha256(value));
+    }
+    None
+}
+
+/// Получает контрольную сумму инсталлятора: `<url>.sha1`, затем `<url>.sha256`,
+/// затем заголовки HEAD `x-checksum-sha1/sha256`. Сеть и отсутствие суммы различаются.
+async fn fetch_installer_checksum(
     http: &reqwest::Client,
     artifact_url: &str,
     label: &str,
-) -> Result<String, AppError> {
-    let sha_url = format!("{artifact_url}.sha1");
-    if let Ok(response) = http.get(&sha_url).send().await {
-        if response.status().is_success() {
-            if let Ok(body) = response.text().await {
-                if let Some(sha1) = parse_sha1_text(&body) {
-                    return Ok(sha1);
-                }
+) -> Result<InstallerChecksum, AppError> {
+    let mut any_response = false;
+    let mut last_network_error = String::new();
+
+    let (sha1_result, sha1_responded) = fetch_sidecar(
+        http,
+        &format!("{artifact_url}.sha1"),
+        parse_sha1_body,
+        2,
+    )
+    .await;
+    any_response |= sha1_responded;
+    match sha1_result {
+        SidecarResult::Found(sha1) => return Ok(InstallerChecksum::Sha1(sha1)),
+        SidecarResult::NotFound => {}
+        SidecarResult::NetworkFailed(err) => last_network_error = err,
+    }
+
+    let (sha256_result, sha256_responded) = fetch_sidecar(
+        http,
+        &format!("{artifact_url}.sha256"),
+        parse_sha256_text,
+        1,
+    )
+    .await;
+    any_response |= sha256_responded;
+    match sha256_result {
+        SidecarResult::Found(sha256) => return Ok(InstallerChecksum::Sha256(sha256)),
+        SidecarResult::NotFound => {}
+        SidecarResult::NetworkFailed(err) => {
+            if last_network_error.is_empty() {
+                last_network_error = err;
             }
         }
     }
-    if let Ok(response) = http.head(artifact_url).send().await {
-        if response.status().is_success() {
-            if let Some(value) = response
-                .headers()
-                .get("x-checksum-sha1")
-                .and_then(|value| value.to_str().ok())
-            {
-                if let Some(sha1) = parse_sha1_text(value) {
-                    return Ok(sha1);
-                }
-            }
+
+    // HEAD имеет смысл только если сервер хоть раз ответил: иначе он лишь добавит ожидание.
+    if any_response {
+        if let Some(checksum) = fetch_head_checksum(http, artifact_url).await {
+            return Ok(checksum);
         }
     }
-    Err(AppError::coded_details(
-        "LOADER_INSTALL_FAILED",
-        format!("Не удалось получить контрольную сумму инсталлятора {label}. Установка остановлена для безопасности."),
-        sha_url,
-    ))
+
+    if any_response {
+        Err(AppError::coded_details(
+            "LOADER_CHECKSUM_MISSING",
+            format!(
+                "Не удалось проверить целостность инсталлятора {label}: сервер не отдал контрольную сумму."
+            ),
+            artifact_url.to_string(),
+        ))
+    } else {
+        Err(server_unreachable_error(label, artifact_url, last_network_error))
+    }
 }
 
 pub fn resolved_version_id(kind: LoaderKind, mc_version: &str, loader_version: &str) -> String {
@@ -341,19 +489,33 @@ async fn install_via_installer(
     let _ = tokio::fs::remove_file(&installer_path).await;
 
     reporter.check_cancelled()?;
-    let installer_sha1 = fetch_sha1_checksum(&state.http, installer_url, label).await?;
+    let checksum = fetch_installer_checksum(&state.http, installer_url, label).await?;
     let before = version_dir_names(game_dir);
+    let (sha1, sha256) = match checksum {
+        InstallerChecksum::Sha1(value) => (Some(value), None),
+        InstallerChecksum::Sha256(value) => (None, Some(value)),
+    };
     let job = DownloadJob {
         url: installer_url.to_string(),
         destination: installer_path.clone(),
-        sha1: Some(installer_sha1),
-        sha256: None,
+        sha1,
+        sha256,
         sha512: None,
         size: None,
         label: Some(format!("{label} {loader_version} installer.jar")),
         api_key: None,
     };
-    download_jobs(&state.http, reporter, vec![job], 1).await?;
+    if let Err(err) = download_jobs(&state.http, reporter, vec![job], 1).await {
+        if err.code() == "TASK_CANCELLED" {
+            return Err(err);
+        }
+        return Err(match err.code() {
+            "DOWNLOAD_FAILED" => {
+                server_unreachable_error(label, installer_url, err.to_string())
+            }
+            _ => err,
+        });
+    }
 
     reporter.set_stage("installing", Some(&format!("Инсталлятор {label} {loader_version}…")));
     let run_result = run_installer_jar(
@@ -724,5 +886,115 @@ mod tests {
             .expect("installed profile");
         assert!(found.ends_with("1.20.1-forge-47.2.0.json"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn start_test_http<F>(handler: F) -> String
+    where
+        F: Fn(&str, &str) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handler = std::sync::Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let mut first = request.lines().next().unwrap_or("").split_whitespace();
+                    let method = first.next().unwrap_or("");
+                    let path = first.next().unwrap_or("");
+                    let (status, headers, body) = handler(method, path);
+                    let reason = if status == 200 { "OK" } else { "Not Found" };
+                    let mut response = format!("HTTP/1.1 {status} {reason}\r\n");
+                    for (name, value) in headers {
+                        response.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    response.push_str(&format!(
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    ));
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = socket.write_all(body.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn installer_checksum_falls_back_to_sha256() {
+        let base = start_test_http(|method, path| {
+            if method == "GET" && path.ends_with(".sha256") {
+                (200, vec![], format!("{}  installer.jar\n", "ab".repeat(32)))
+            } else {
+                (404, vec![], String::new())
+            }
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let checksum = fetch_installer_checksum(&client, &format!("{base}/installer.jar"), "NeoForge")
+            .await
+            .expect("checksum");
+        assert_eq!(checksum, InstallerChecksum::Sha256("ab".repeat(32)));
+    }
+
+    #[tokio::test]
+    async fn installer_checksum_uses_head_header() {
+        let sha1 = "0deb8e547a9e3f098a4c9f082903499703c52f5d";
+        let base = start_test_http(move |method, path| {
+            if method == "HEAD" && path == "/installer.jar" {
+                (
+                    200,
+                    vec![("x-checksum-sha1", sha1.to_string())],
+                    String::new(),
+                )
+            } else {
+                (404, vec![], String::new())
+            }
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let checksum = fetch_installer_checksum(&client, &format!("{base}/installer.jar"), "NeoForge")
+            .await
+            .expect("checksum");
+        assert_eq!(checksum, InstallerChecksum::Sha1(sha1.to_string()));
+    }
+
+    #[tokio::test]
+    async fn installer_checksum_reports_missing_when_server_has_no_checksums() {
+        let base = start_test_http(|_, _| (404, vec![], String::new())).await;
+        let client = reqwest::Client::new();
+        let error = fetch_installer_checksum(&client, &format!("{base}/installer.jar"), "NeoForge")
+            .await
+            .expect_err("missing checksum");
+        assert_eq!(error.code(), "LOADER_CHECKSUM_MISSING");
+        assert!(error.to_string().contains("целостность"));
+        assert!(!error.to_string().contains("контрольную сумму инсталлятора"));
+    }
+
+    #[tokio::test]
+    async fn installer_checksum_reports_unreachable_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let client = reqwest::Client::new();
+        let error = fetch_installer_checksum(
+            &client,
+            &format!("http://{addr}/installer.jar"),
+            "NeoForge",
+        )
+        .await
+        .expect_err("unreachable");
+        assert_eq!(error.code(), "LOADER_SERVER_UNREACHABLE");
+        assert!(error.to_string().contains("Сервер загрузки NeoForge недоступен"));
+        assert!(error.to_string().contains("Повторить"));
     }
 }
