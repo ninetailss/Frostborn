@@ -15,6 +15,17 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 /// до этого поле можно заполнить вручную в config.json или Общих настройках.
 pub const DEFAULT_MICROSOFT_CLIENT_ID: &str = "";
 
+/// Ключ CurseForge API, вшитый при сборке (из `FROSTBORN_CURSEFORGE_API_KEY` / локального `.env`).
+/// В исходниках ключа нет; если при сборке он не передан — строка пустая.
+pub const BUILTIN_CURSEFORGE_API_KEY: &str = match option_env!("FROSTBORN_CURSEFORGE_API_KEY") {
+    Some(value) => value,
+    None => "",
+};
+
+pub fn builtin_curseforge_api_key() -> &'static str {
+    BUILTIN_CURSEFORGE_API_KEY.trim()
+}
+
 pub const MIN_MEMORY_MB: u32 = 512;
 pub const MAX_MEMORY_MB: u32 = 1_048_576;
 pub const MIN_WINDOW_WIDTH: u32 = 320;
@@ -135,6 +146,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub elyby_client_secret: String,
     pub curseforge_api_key: String,
+    /// Использовать встроенный в сборку ключ CurseForge, если пользовательский пуст.
+    pub curseforge_use_builtin_key: bool,
     pub default_memory: MemorySettings,
     pub default_jvm_preset: JvmPreset,
     pub default_window: WindowSettings,
@@ -142,6 +155,21 @@ pub struct AppConfig {
     pub backups: BackupsConfig,
     pub p2p: P2pConfig,
     pub java: JavaConfig,
+}
+
+impl AppConfig {
+    /// Действующий ключ CurseForge: пользовательский ключ из config.json,
+    /// а если он пуст — встроенный в сборку (если он есть).
+    pub fn effective_curseforge_api_key(&self) -> String {
+        let custom = self.curseforge_api_key.trim();
+        if !custom.is_empty() {
+            custom.to_string()
+        } else if self.curseforge_use_builtin_key {
+            builtin_curseforge_api_key().to_string()
+        } else {
+            String::new()
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -153,6 +181,7 @@ impl Default for AppConfig {
             elyby_client_id: String::new(),
             elyby_client_secret: String::new(),
             curseforge_api_key: String::new(),
+            curseforge_use_builtin_key: true,
             default_memory: MemorySettings {
                 mode: MemoryMode::Auto,
                 min_mb: MIN_MEMORY_MB,
@@ -324,6 +353,10 @@ pub struct ConfigView {
     pub elyby_client_secret_hint: Option<String>,
     pub curseforge_api_key_set: bool,
     pub curseforge_api_key_hint: Option<String>,
+    /// Действующий ключ — встроенный в сборку (пользовательский ключ не задан).
+    pub curseforge_api_key_builtin: bool,
+    /// В сборку вшит ключ CurseForge (даже если сейчас используется пользовательский).
+    pub curseforge_api_key_builtin_available: bool,
     pub default_memory: MemoryDto,
     pub default_jvm_preset: JvmPreset,
     pub default_window: WindowSettings,
@@ -345,10 +378,14 @@ fn mask_secret(value: &str) -> String {
 
 impl ConfigView {
     pub fn from_config(config: &AppConfig) -> Self {
-        let (key_set, hint) = if config.curseforge_api_key.is_empty() {
+        let effective_key = config.effective_curseforge_api_key();
+        let builtin_available =
+            config.curseforge_use_builtin_key && !builtin_curseforge_api_key().is_empty();
+        let builtin_active = config.curseforge_api_key.trim().is_empty() && !effective_key.is_empty();
+        let (key_set, hint) = if effective_key.is_empty() {
             (false, None)
         } else {
-            (true, Some(mask_secret(&config.curseforge_api_key)))
+            (true, Some(mask_secret(&effective_key)))
         };
         let (secret_set, secret_hint) = if config.elyby_client_secret.is_empty() {
             (false, None)
@@ -364,6 +401,8 @@ impl ConfigView {
             elyby_client_secret_hint: secret_hint,
             curseforge_api_key_set: key_set,
             curseforge_api_key_hint: hint,
+            curseforge_api_key_builtin: builtin_active,
+            curseforge_api_key_builtin_available: builtin_available,
             default_memory: MemoryDto::from(&config.default_memory),
             default_jvm_preset: config.default_jvm_preset,
             default_window: config.default_window.clone(),
@@ -664,6 +703,7 @@ mod tests {
         .expect("update config");
 
         assert!(view.curseforge_api_key_set);
+        assert!(!view.curseforge_api_key_builtin);
         assert_eq!(view.curseforge_api_key_hint.as_deref(), Some("••••3456"));
         let serialized = serde_json::to_string(&view).expect("serialize view");
         assert!(!serialized.contains("secret-key-123456"));
@@ -685,8 +725,41 @@ mod tests {
         )
         .await
         .expect("clear key");
-        assert!(!cleared.curseforge_api_key_set);
-        assert!(cleared.curseforge_api_key_hint.is_none());
+        let builtin = builtin_curseforge_api_key();
+        assert_eq!(
+            cleared.curseforge_api_key_builtin_available,
+            !builtin.is_empty()
+        );
+        if builtin.is_empty() {
+            assert!(!cleared.curseforge_api_key_set);
+            assert!(cleared.curseforge_api_key_hint.is_none());
+            assert!(!cleared.curseforge_api_key_builtin);
+        } else {
+            assert!(cleared.curseforge_api_key_set);
+            assert!(cleared.curseforge_api_key_builtin);
+            assert_eq!(cleared.curseforge_api_key_hint, Some(mask_secret(builtin)));
+            assert!(!serde_json::to_string(&cleared).unwrap().contains(builtin));
+        }
+    }
+
+    #[test]
+    fn effective_curseforge_key_prefers_custom_and_falls_back_to_builtin() {
+        let mut config = AppConfig::default();
+        assert_eq!(
+            config.effective_curseforge_api_key(),
+            builtin_curseforge_api_key()
+        );
+        config.curseforge_api_key = "  custom-key-123456  ".to_string();
+        assert_eq!(config.effective_curseforge_api_key(), "custom-key-123456");
+        config.curseforge_api_key.clear();
+        assert_eq!(
+            config.effective_curseforge_api_key(),
+            builtin_curseforge_api_key()
+        );
+        config.curseforge_use_builtin_key = false;
+        assert_eq!(config.effective_curseforge_api_key(), "");
+        let builtin = builtin_curseforge_api_key();
+        assert!(builtin.is_empty() || builtin.chars().all(|c| c.is_ascii_graphic()));
     }
 
     #[tokio::test]

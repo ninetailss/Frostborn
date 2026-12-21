@@ -17,7 +17,7 @@ use crate::error::AppError;
 /// вредоносным/сломанным сервером, если размер не заявлен в задании).
 pub const MAX_SINGLE_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DownloadJob {
     pub url: String,
     pub destination: PathBuf,
@@ -26,6 +26,32 @@ pub struct DownloadJob {
     pub sha512: Option<String>,
     pub size: Option<u64>,
     pub label: Option<String>,
+    /// API-ключ CurseForge для заголовка `x-api-key` (CDN с июля 2026 требует ключ).
+    pub api_key: Option<String>,
+}
+
+// Ручной Debug: ключ не должен попадать в логи даже при отладочном выводе задания.
+impl std::fmt::Debug for DownloadJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadJob")
+            .field("url", &self.url)
+            .field("destination", &self.destination)
+            .field("sha1", &self.sha1)
+            .field("sha256", &self.sha256)
+            .field("sha512", &self.sha512)
+            .field("size", &self.size)
+            .field("label", &self.label)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// URL указывает на CDN CurseForge (`edge.forgecdn.net`, `mediafilez.forgecdn.net` и т.п.).
+pub fn is_curseforge_cdn_url(raw_url: &str) -> bool {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "forgecdn.net" || host.ends_with(".forgecdn.net"))
 }
 
 impl DownloadJob {
@@ -39,6 +65,7 @@ impl DownloadJob {
             sha512: None,
             size: None,
             label: None,
+            api_key: None,
         }
     }
 
@@ -209,7 +236,11 @@ async fn download_attempt(
     if job.url.trim().is_empty() {
         return Err(download_error("Не указан URL файла.", job, "empty url"));
     }
-    let response = http.get(&job.url).send().await.map_err(|err| {
+    let mut request = http.get(&job.url);
+    if let Some(api_key) = job.api_key.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        request = request.header("x-api-key", api_key);
+    }
+    let response = request.send().await.map_err(|err| {
         AppError::coded_details(
             "DOWNLOAD_FAILED_RETRY",
             "Сетевая ошибка при загрузке файла.",
@@ -218,6 +249,13 @@ async fn download_attempt(
     })?;
     let status = response.status();
     if !status.is_success() {
+        if matches!(status.as_u16(), 401 | 403) && is_curseforge_cdn_url(&job.url) {
+            return Err(AppError::coded_details(
+                "DOWNLOAD_FAILED",
+                "CurseForge отклонил загрузку файла: требуется действительный CurseForge API key.",
+                format!("{}: HTTP {status}", job.label_text()),
+            ));
+        }
         let retryable = status.is_server_error();
         let mut error = download_error(
             format!("Сервер вернул ошибку {status}."),
@@ -540,6 +578,7 @@ mod tests {
             sha512: None,
             size: Some(5),
             label: None,
+            api_key: None,
         };
         let first = download_jobs(&env.state.http, &reporter, vec![job.clone()], 16)
             .await
@@ -567,6 +606,7 @@ mod tests {
             sha512: None,
             size: None,
             label: Some("bad.bin".to_string()),
+            api_key: None,
         };
         let error = download_jobs(&env.state.http, &reporter, vec![job], 16)
             .await
@@ -596,6 +636,7 @@ mod tests {
             sha512: None,
             size: Some(3),
             label: Some("big.bin".to_string()),
+            api_key: None,
         };
         let error = download_jobs(&env.state.http, &reporter, vec![job], 4)
             .await
@@ -609,5 +650,50 @@ mod tests {
             .filter(|name| name.contains(".part"))
             .collect();
         assert!(leftovers.is_empty(), "временные .part не удалены: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn sends_curseforge_api_key_header_and_redacts_it_in_debug() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let env = TestEnv::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0u8; 2048];
+            let read = socket.read(&mut buffer).await.expect("read");
+            let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+            let _ = tx.send(request);
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+        let (_task_id, reporter) = begin_task(&env.state, None, "test", "Загрузка").expect("task");
+        let destination = env.root.join("keyed.bin");
+        let job = DownloadJob {
+            url: format!("http://{addr}/file.bin"),
+            destination: destination.clone(),
+            sha1: None,
+            sha256: None,
+            sha512: None,
+            size: Some(2),
+            label: Some("keyed.bin".to_string()),
+            api_key: Some("secret-api-key".to_string()),
+        };
+        assert!(!format!("{job:?}").contains("secret-api-key"));
+        download_single(&env.state.http, &reporter, &job)
+            .await
+            .expect("download");
+        let request = rx.await.expect("request");
+        assert!(
+            request.contains("\r\nx-api-key: secret-api-key\r\n"),
+            "заголовок ключа CurseForge не отправлен: {request}"
+        );
+        assert_eq!(std::fs::read(&destination).expect("read"), b"ok");
+        assert!(is_curseforge_cdn_url(
+            "https://edge.forgecdn.net/files/10139/634/file.jar"
+        ));
+        assert!(!is_curseforge_cdn_url("https://example.com/forgecdn.net"));
     }
 }

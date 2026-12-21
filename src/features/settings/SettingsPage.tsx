@@ -552,7 +552,9 @@ export function SettingsPage() {
                       clearCfKey
                         ? "Ключ будет удалён после сохранения"
                         : config.curseforgeApiKeySet
-                          ? "Новый ключ заменит сохранённый"
+                          ? config.curseforgeApiKeyBuiltin
+                            ? "Новый ключ заменит встроенный"
+                            : "Новый ключ заменит сохранённый"
                           : "API-ключ CurseForge"
                     }
                     className="pr-10 font-mono text-xs"
@@ -582,26 +584,34 @@ export function SettingsPage() {
                   <span className="inline-flex flex-wrap items-center gap-2">
                     <KeyRound className="h-4 w-4 text-frost-success" strokeWidth={1.9} aria-hidden="true" />
                     <span>
-                      Ключ сохранён:{" "}
+                      {config.curseforgeApiKeyBuiltin ? "Встроенный ключ активен: " : "Ключ сохранён: "}
                       <span className="font-mono text-frost-muted">{config.curseforgeApiKeyHint}</span>
                     </span>
                   </span>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={saving}
-                    onClick={() => {
-                      setClearCfKey(true);
-                      setCfKeyInput("");
-                      if (saveError) setSaveError(null);
-                    }}
-                  >
-                    Сбросить ключ
-                  </Button>
+                  {config.curseforgeApiKeyBuiltin ? (
+                    <span className="text-frost-muted">Работает из коробки — можно заменить своим ключом.</span>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={saving}
+                      onClick={() => {
+                        setClearCfKey(true);
+                        setCfKeyInput("");
+                        if (saveError) setSaveError(null);
+                      }}
+                    >
+                      Сбросить ключ
+                    </Button>
+                  )}
                 </div>
               ) : clearCfKey ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-2 text-xs text-frost-warning">
-                  <span>Ключ CurseForge будет удалён после сохранения настроек.</span>
+                  <span>
+                    {config.curseforgeApiKeyBuiltinAvailable
+                      ? "Сохранённый ключ будет удалён — продолжит использоваться встроенный ключ."
+                      : "Ключ CurseForge будет удалён после сохранения настроек."}
+                  </span>
                   <Button variant="secondary" size="sm" disabled={saving} onClick={() => setClearCfKey(false)}>
                     Отменить
                   </Button>

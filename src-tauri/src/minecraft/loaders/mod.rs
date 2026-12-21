@@ -352,6 +352,7 @@ async fn install_via_installer(
         sha512: None,
         size: None,
         label: Some(format!("{label} {loader_version} installer.jar")),
+        api_key: None,
     };
     download_jobs(&state.http, reporter, vec![job], 1).await?;
 

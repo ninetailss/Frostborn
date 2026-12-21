@@ -212,6 +212,7 @@ pub fn plan_files(
         sha512: None,
         size: client.size,
         label: Some(format!("client.jar ({base_version_id})")),
+        api_key: None,
     };
 
     let libraries_dir = game_dir.join("libraries");
@@ -247,6 +248,7 @@ pub fn plan_files(
                         sha512: None,
                         size: artifact.and_then(|a| a.size).or(library.size),
                         label: Some(library.name.clone()),
+                        api_key: None,
                     });
                 }
             }
@@ -271,6 +273,7 @@ pub fn plan_files(
                             sha512: None,
                             size: artifact.and_then(|a| a.size).or(library.size),
                             label: Some(format!("{} ({classifier})", library.name)),
+                            api_key: None,
                         },
                         excludes: library
                             .extract
@@ -303,6 +306,7 @@ pub fn plan_files(
                         sha512: None,
                         size: index.size,
                         label: Some(format!("asset index {}", index.id)),
+                        api_key: None,
                     },
                     path,
                 })
@@ -366,6 +370,7 @@ fn asset_jobs(plan: &FilePlan, index: &AssetIndex) -> Result<Vec<DownloadJob>, A
             sha512: None,
             size: Some(object.size),
             label: Some(format!("asset {hash}")),
+            api_key: None,
         });
     }
     Ok(jobs)

@@ -66,6 +66,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Встраивается в релизную сборку (см. src-tauri/build.rs); в репозитории ключа нет.
+          FROSTBORN_CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Frostborn ${{ github.ref_name }}"

@@ -744,7 +744,7 @@ pub async fn catalog_install_modpack(
                 version
             }
             CatalogSource::Curseforge => {
-                let api_key = state.config.read().await.curseforge_api_key.clone();
+                let api_key = state.config.read().await.effective_curseforge_api_key();
                 if api_key.trim().is_empty() {
                     return Err(AppError::coded(
                         "CURSEFORGE_KEY_MISSING",
@@ -794,6 +794,7 @@ async fn install_modpack_version(
         )
     })?;
     let temp_path = temp_dir.join(format!("{}-{}", Uuid::new_v4().simple(), filename));
+    let curseforge_api_key = state.config.read().await.effective_curseforge_api_key();
     let job = DownloadJob {
         url: version.file.url.clone(),
         destination: temp_path.clone(),
@@ -802,6 +803,7 @@ async fn install_modpack_version(
         sha512: version.file.sha512.clone(),
         size: version.file.size,
         label: Some(version.file.filename.clone()),
+        api_key: (version.source == CatalogSource::Curseforge).then(|| curseforge_api_key.clone()),
     };
     reporter.set_stage("downloading", Some("Скачивание модпака…"));
     let download_result = download_jobs(&state.http, reporter, vec![job], 1).await;
@@ -832,7 +834,7 @@ async fn import_modpack_from_path(
         .map_err(|err| AppError::internal(format!("Ошибка чтения модпака: {err}")))??;
     reporter.check_cancelled()?;
 
-    let api_key = state.config.read().await.curseforge_api_key.clone();
+    let api_key = state.config.read().await.effective_curseforge_api_key();
     if plan.format == ModpackFormat::Curseforge && api_key.trim().is_empty() {
         return Err(AppError::coded(
             "CURSEFORGE_KEY_MISSING",
@@ -914,6 +916,8 @@ async fn import_modpack_from_path(
                     sha512: file.sha512.clone(),
                     size: file.size,
                     label: Some(display),
+                    api_key: (plan.format == ModpackFormat::Curseforge)
+                        .then(|| api_key.clone()),
                 });
             }
             let download_result = download_jobs(&state.http, reporter, jobs, 6).await;

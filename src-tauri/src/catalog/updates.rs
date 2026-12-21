@@ -347,7 +347,7 @@ pub async fn catalog_check_mod_updates(
 ) -> Result<ModUpdatesResult, AppError> {
     let instance = instances::load_instance(state, instance_id).await?;
     let game_dir = game_dir_for_instance(&state.paths, instance_id)?;
-    let api_key = state.config.read().await.curseforge_api_key.clone();
+    let api_key = state.config.read().await.effective_curseforge_api_key();
     let (candidates, checked, unknown) =
         check_updates_internal(state, &instance, &game_dir, &api_key).await?;
     Ok(ModUpdatesResult {
@@ -372,7 +372,7 @@ pub async fn catalog_apply_mod_updates(
         let _guard = state.try_lock_instance(&uuid)?;
         let instance = instances::load_instance(state, instance_id).await?;
         let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
-        let api_key = state.config.read().await.curseforge_api_key.clone();
+        let api_key = state.config.read().await.effective_curseforge_api_key();
         reporter.set_stage("checking", Some("Проверка доступных обновлений…"));
         let (candidates, _, _) =
             check_updates_internal(state, &instance, &game_dir, &api_key).await?;

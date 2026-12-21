@@ -93,6 +93,10 @@ export interface ConfigView {
   elybyClientSecretHint: string | null;
   curseforgeApiKeySet: boolean;
   curseforgeApiKeyHint: string | null;
+  /** Действующий ключ встроен в сборку (пользовательский ключ не задан). */
+  curseforgeApiKeyBuiltin: boolean;
+  /** В сборку вшит ключ CurseForge. */
+  curseforgeApiKeyBuiltinAvailable: boolean;
   defaultMemory: MemorySettings;
   defaultJvmPreset: JvmPreset;
   defaultWindow: WindowSettings;

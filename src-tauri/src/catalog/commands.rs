@@ -109,7 +109,7 @@ async fn cached_icon(state: &AppState, url: &str) -> Option<String> {
 }
 
 async fn sources_status(state: &AppState) -> Vec<CatalogSourceStatus> {
-    let api_key = state.config.read().await.curseforge_api_key.clone();
+    let api_key = state.config.read().await.effective_curseforge_api_key();
     let cf = curseforge::check_status(&state.http, &api_key).await;
     vec![
         CatalogSourceStatus {
@@ -155,7 +155,7 @@ pub async fn catalog_search(
         None => (None, None),
     };
 
-    let api_key = state.config.read().await.curseforge_api_key.clone();
+    let api_key = state.config.read().await.effective_curseforge_api_key();
     let mut statuses = sources_status(&state).await;
     let cf_enabled = statuses
         .iter()
@@ -255,7 +255,7 @@ pub async fn catalog_get_project(
     match source {
         CatalogSource::Modrinth => modrinth::get_project(&state.http, project_id).await,
         CatalogSource::Curseforge => {
-            let api_key = state.config.read().await.curseforge_api_key.clone();
+            let api_key = state.config.read().await.effective_curseforge_api_key();
             curseforge::get_project(
                 &state.http,
                 &api_key,
@@ -305,7 +305,7 @@ pub async fn catalog_list_versions(
             modrinth::list_versions(&state.http, project_id, mc_version.as_deref(), loader).await
         }
         CatalogSource::Curseforge => {
-            let api_key = state.config.read().await.curseforge_api_key.clone();
+            let api_key = state.config.read().await.effective_curseforge_api_key();
             curseforge::list_files(&state.http, &api_key, project_id, mc_version.as_deref(), loader).await
         }
     }

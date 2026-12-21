@@ -46,6 +46,16 @@ npm run tauri build    # релизная сборка и установщики
 - Linux — `appimage/*.AppImage` и `deb/*.deb`;
 - macOS — `dmg/*.dmg`.
 
+### CurseForge API key
+
+Ключ CurseForge не хранится в репозитории и не коммитится. Для локальной сборки создайте в корне файл `.env` (он в `.gitignore`):
+
+```bash
+FROSTBORN_CURSEFORGE_API_KEY=ваш_ключ
+```
+
+или задайте одноимённую переменную окружения. `src-tauri/build.rs` вшивает ключ в сборку, и лаунчер использует его автоматически, если в настройках не указан свой ключ. Для GitHub Releases тот же ключ передаётся из Actions Secret `CURSEFORGE_API_KEY` (см. `.github/workflows/release.yml`). Без ключа каталог работает через Modrinth.
+
 ### Проверки
 
 ```bash

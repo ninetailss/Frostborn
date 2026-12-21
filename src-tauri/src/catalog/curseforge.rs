@@ -123,6 +123,7 @@ async fn request_json(
 }
 
 /// Мягкая проверка доступности CurseForge: пустой или невалидный ключ отключает источник, сеть не ломает UI.
+/// Проверяется именно поиск — без него каталог CurseForge не сможет показать проекты.
 pub async fn check_status(http: &reqwest::Client, api_key: &str) -> CatalogSourceStatus {
     if api_key.trim().is_empty() {
         return CatalogSourceStatus {
@@ -135,8 +136,11 @@ pub async fn check_status(http: &reqwest::Client, api_key: &str) -> CatalogSourc
         };
     }
     let response = http
-        .get(format!("{CF_API}/games/{CF_GAME_MINECRAFT}"))
+        .get(format!(
+            "{CF_API}/mods/search?gameId={CF_GAME_MINECRAFT}&index=0&pageSize=1"
+        ))
         .header("x-api-key", api_key.trim())
+        .header("Accept", "application/json")
         .timeout(Duration::from_secs(8))
         .send()
         .await;
@@ -146,7 +150,7 @@ pub async fn check_status(http: &reqwest::Client, api_key: &str) -> CatalogSourc
             enabled: false,
             reason: Some("CURSEFORGE_KEY_INVALID".to_string()),
             message: Some(
-                "CurseForge API отклонил сохранённый ключ. Проверьте API key в «Общих настройках»."
+                "CurseForge API отклонил ключ для поиска (HTTP 403). Проверьте API key в «Общих настройках» — новый ключ должен быть активирован для поиска."
                     .to_string(),
             ),
         },

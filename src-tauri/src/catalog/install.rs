@@ -428,6 +428,7 @@ pub(crate) async fn install_targets(
         AppError::storage_io("Не удалось создать staging-каталог для установки.", Some(err.to_string()))
     })?;
 
+    let curseforge_api_key = state.config.read().await.effective_curseforge_api_key();
     let result: Result<Vec<String>, AppError> = async {
         let mut jobs = Vec::new();
         for target in targets {
@@ -445,6 +446,8 @@ pub(crate) async fn install_targets(
                     "{} ({})",
                     target.display_title, target.dest_file_name
                 )),
+                api_key: (target.version.source == crate::catalog::CatalogSource::Curseforge)
+                    .then(|| curseforge_api_key.clone()),
             });
         }
         reporter.set_stage("downloading", Some("Скачивание файлов…"));
@@ -619,7 +622,7 @@ pub async fn catalog_install(
         let _guard = state.try_lock_instance(&uuid)?;
         let instance = instances::load_instance(state, instance_id).await?;
         let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
-        let api_key = state.config.read().await.curseforge_api_key.clone();
+        let api_key = state.config.read().await.effective_curseforge_api_key();
         let mut index = load_content_index(&game_dir);
 
         reporter.set_stage("resolving", Some("Выбор совместимой версии…"));

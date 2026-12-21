@@ -625,6 +625,7 @@ pub async fn p2p_join(
                         sha512: None,
                         size: Some(file.size),
                         label: Some(file.path.clone()),
+                        api_key: None,
                     });
                 }
                 if let Err(err) = download_jobs(&state.http, &reporter, jobs, 4).await {

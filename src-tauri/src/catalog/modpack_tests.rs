@@ -258,6 +258,8 @@ async fn imports_mrpack_from_local_http_and_rolls_back_on_hash_error() {
     assert_eq!(after, before);
 
     // CurseForge .zip Р±РµР· РєР»СЋС‡Р°: РјСЏРіРєР°СЏ РѕС€РёР±РєР° Рё СЃР±РѕСЂРєР° РЅРµ СЃРѕР·РґР°С‘С‚СЃСЏ.
+    // В тестовой сборке ключ может быть вшит из .env — отключаем встроенный ключ явно.
+    env.state.config.write().await.curseforge_use_builtin_key = false;
     let cf = root.join("cf.zip");
     let manifest = serde_json::json!({
         "manifestType": "minecraftModpack",
