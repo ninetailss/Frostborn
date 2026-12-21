@@ -667,7 +667,25 @@ mod tests {
         assert_eq!(value["backups"]["keep_per_world"], 5);
         assert_eq!(value["p2p"]["prefer_upnp"], true);
         assert_eq!(value["java"]["prefer_local_runtime"], true);
+        assert_eq!(value["curseforge_use_builtin_key"], true);
         assert!(value.get("defaultMemory").is_none());
+    }
+
+    #[test]
+    fn legacy_config_without_builtin_flag_uses_builtin_curseforge_key() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("serialize");
+        let object = value.as_object_mut().expect("object");
+        object.remove("curseforge_use_builtin_key");
+        object.insert(
+            "curseforge_api_key".to_string(),
+            serde_json::Value::String(String::new()),
+        );
+        let config: AppConfig = serde_json::from_value(value).expect("legacy config");
+        assert!(config.curseforge_use_builtin_key);
+        assert_eq!(
+            config.effective_curseforge_api_key(),
+            builtin_curseforge_api_key()
+        );
     }
 
     #[test]
