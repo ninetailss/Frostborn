@@ -5,8 +5,10 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Download,
+  Info,
   Link2,
   Loader2,
   Play,
@@ -30,6 +32,7 @@ import { cn, formatBytes, loaderLabel } from "../../lib/format";
 import { onP2pStatus } from "../../lib/events";
 import { api, toAppError } from "../../lib/ipc";
 import type {
+  AppError,
   P2pClientStatus,
   P2pHostStatus,
   P2pJoinResult,
@@ -76,7 +79,7 @@ const CLIENT_STEPS: Array<{ title: string; description: string; icon: LucideIcon
   },
   {
     title: "Запуск сборки",
-    description: "Подготовим Java и файлы игры, применим привычки и запустим игру.",
+    description: "Подготовим Java и файлы игры, перенесём ваши настройки и запустим игру.",
     icon: Play,
   },
 ];
@@ -95,6 +98,43 @@ function channelLabel(channel: string | null): string {
   if (channel === "upnp") return "Прямое подключение";
   if (channel === "cloudflared") return "Через интернет";
   return "—";
+}
+
+/** Понятный текст ошибки P2P без технических подробностей (URL, manifest.json, стеков). */
+function friendlyP2pMessage(code: string, message: string): string {
+  switch (code) {
+    case "P2P_INVALID_CODE":
+      return "Похоже, ссылка или код скопированы не полностью. Скопируйте приглашение целиком или попросите другое.";
+    case "P2P_UNREACHABLE":
+      return "Не удалось подключиться. Проверьте, что друг ещё раздаёт сборку, и доступность интернета.";
+    case "P2P_INVALID_MANIFEST":
+      return "Приглашение повреждено. Попросите друга нажать «Скопировать приглашение» ещё раз.";
+    case "NETWORK_ERROR":
+      return "Нет подключения к интернету. Проверьте сеть и попробуйте снова.";
+    default:
+      return message;
+  }
+}
+
+function friendlyP2pError(error: AppError): string {
+  return friendlyP2pMessage(error.code, error.message);
+}
+
+/** Достаёт ссылку или код из вставленного текста приглашения. */
+function extractShareCode(raw: string): string {
+  const text = raw.trim();
+  const code = text.match(/fb1_[A-Za-z0-9_-]+/);
+  if (code) return code[0];
+  const url = text.match(/https?:\/\/[^\s]+/);
+  if (url) return url[0];
+  return text;
+}
+
+/** Готовый текст приглашения для друга: одна ссылка (или код) и куда её вставить. */
+function buildInvitation(status: P2pHostStatus): string {
+  const target = status.url || status.code || "";
+  const name = status.instanceName ? ` «${status.instanceName}»` : "";
+  return `Приглашаю в сборку${name} в Frostborn. Открой Frostborn → «Раздача сборки» → «Подключиться по коду» и вставь: ${target}`;
 }
 
 function needsAccountError(code: string): boolean {
@@ -158,7 +198,7 @@ export function P2pPage() {
       }
     } catch (reason) {
       if (requestId !== statusRequestRef.current) return;
-      setStatusError(toAppError(reason).message);
+      setStatusError(friendlyP2pError(toAppError(reason)));
     }
   }, []);
 
@@ -274,7 +314,7 @@ export function P2pPage() {
       }
     } catch (reason) {
       const error = toAppError(reason);
-      const message = error.details ? `${error.message} (${error.details})` : error.message;
+      const message = friendlyP2pError(error);
       setHostError(message);
       try {
         const current = await api.p2pGetStatus();
@@ -282,7 +322,6 @@ export function P2pPage() {
       } catch {
         setHostStatus({ ...IDLE_HOST, state: "error", error: message });
       }
-      push({ tone: "error", title: "Не удалось запустить раздачу", description: error.message });
     } finally {
       setHostBusy(false);
     }
@@ -302,7 +341,7 @@ export function P2pPage() {
       });
     } catch (reason) {
       const error = toAppError(reason);
-      push({ tone: "error", title: "Не удалось остановить раздачу", description: error.message });
+      push({ tone: "error", title: "Не удалось остановить раздачу", description: friendlyP2pError(error) });
     } finally {
       setHostStopping(false);
     }
@@ -318,7 +357,7 @@ export function P2pPage() {
 
   const handlePreview = async () => {
     if (previewing || joining || launchingGame) return;
-    const trimmed = joinCode.trim();
+    const trimmed = extractShareCode(joinCode);
     if (!trimmed) return;
     setPreviewing(true);
     setPreview(null);
@@ -336,9 +375,7 @@ export function P2pPage() {
       });
     } catch (reason) {
       const error = toAppError(reason);
-      const message = error.details ? `${error.message} (${error.details})` : error.message;
-      setPreviewError(message);
-      push({ tone: "error", title: "Не удалось проверить подключение", description: error.message });
+      setPreviewError(friendlyP2pError(error));
     } finally {
       setPreviewing(false);
     }
@@ -367,18 +404,12 @@ export function P2pPage() {
       navigate(`/instances/${instanceId}?tab=console`);
     } catch (reason) {
       const error = toAppError(reason);
-      const message = error.details ? `${error.message} (${error.details})` : error.message;
       const accountIssue = needsAccountError(error.code);
       setLaunchNotice({
         tone: accountIssue ? "warning" : "error",
-        message,
+        message: accountIssue ? error.message : friendlyP2pError(error),
         needsAccount: accountIssue,
         instanceId,
-      });
-      push({
-        tone: accountIssue ? "info" : "error",
-        title: accountIssue ? "Нужен аккаунт для запуска" : "Не удалось запустить игру",
-        description: error.message,
       });
     } finally {
       setLaunchingGame(false);
@@ -387,7 +418,7 @@ export function P2pPage() {
 
   const handleJoin = async () => {
     if (!preview || joining || launchingGame) return;
-    const trimmed = joinCode.trim();
+    const trimmed = extractShareCode(joinCode);
     if (!trimmed) return;
     const taskId = crypto.randomUUID();
     setJoining(true);
@@ -413,9 +444,7 @@ export function P2pPage() {
         setJoinError("Синхронизация отменена. Файлы сборки не изменены.");
         push({ tone: "info", title: "Синхронизация отменена" });
       } else {
-        const message = error.details ? `${error.message} (${error.details})` : error.message;
-        setJoinError(message);
-        push({ tone: "error", title: "Не удалось синхронизировать сборку", description: error.message });
+        setJoinError(friendlyP2pError(error));
       }
     } finally {
       setJoining(false);
@@ -433,11 +462,10 @@ export function P2pPage() {
   const hostBusyOverall = hostStarting || hostStoppingState;
   const stepIndex = hostStepIndex(hostStatus);
   const channelText = hostStatus.channel ? channelLabel(hostStatus.channel) : null;
-  const hostWarning = hostStatus.warning
-    ? /upnp|cloudflare|туннел|health|cgnat/i.test(hostStatus.warning)
-      ? "Прямое подключение недоступно — раздача идёт через интернет."
-      : hostStatus.warning
-    : null;
+  const internetNotice =
+    hostStatus.channel === "cloudflared" ||
+    (hostStatus.warning ? /upnp|cloudflare|туннел|health|cgnat/i.test(hostStatus.warning) : false);
+  const invitationText = hostActive ? buildInvitation(hostStatus) : "";
 
   const downloadList = preview ? [...preview.missing, ...preview.changed] : [];
   const extraList = preview?.extra ?? [];
@@ -462,11 +490,11 @@ export function P2pPage() {
       ) : null}
 
       <div className="grid items-start gap-5 xl:grid-cols-2">
-        <Card className="p-5">
+        <Card className="min-w-0 p-5">
           <CardHeader
             icon={RadioTower}
             title="Раздать сборку"
-            description="Друг подключится к вашему ПК и получит точную копию модов, конфигов, ресурспаков и шейдеров."
+            description="Друг получит копию вашей сборки — доступ к остальным файлам не даётся."
             action={
               hostActive ? (
                 <Badge tone="success" icon={Check}>
@@ -516,77 +544,44 @@ export function P2pPage() {
               </Select>
             </Field>
 
-            <div>
-              <div className="mb-2 text-sm font-medium leading-5 text-frost-muted">
-                Этапы запуска раздачи
+            <div className="space-y-2">
+              <div className="text-sm font-medium leading-5 text-frost-muted">
+                Запуск раздачи
               </div>
-              <ol className="grid grid-cols-5 gap-1.5" aria-label="Этапы запуска раздачи">
-                {HOST_STEPS.map((step, index) => {
-                  const done = hostActive || (stepIndex >= 0 && index < stepIndex);
-                  const active = !hostActive && stepIndex === index;
-                  return (
-                    <li
-                      key={step}
-                      className={cn(
-                        "flex flex-col items-center gap-1.5 rounded-xl border px-1.5 py-3 text-center transition-colors",
-                        done
-                          ? "border-frost-success/25 bg-frost-success/[0.06]"
-                          : active
-                            ? "border-sky-400/35 bg-sky-400/[0.08]"
-                            : "border-slate-800/70 bg-frost-bg/30",
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          "flex h-6 w-6 items-center justify-center rounded-full border font-mono text-xs",
-                          done
-                            ? "border-frost-success/30 bg-frost-success/10 text-frost-success"
-                            : active
-                              ? "border-sky-400/30 bg-sky-400/10 text-sky-300"
-                              : "border-slate-700/80 bg-frost-bg/60 text-frost-muted",
-                        )}
-                      >
-                        {done ? (
-                          <Check className="h-4 w-4" strokeWidth={2.2} aria-hidden="true" />
-                        ) : active ? (
-                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                        ) : (
-                          index + 1
-                        )}
-                      </span>
-                      <span
-                        className={cn(
-                          "text-xs leading-tight",
-                          done
-                            ? "text-frost-success"
-                            : active
-                              ? "text-sky-300"
-                              : "text-frost-muted",
-                        )}
-                      >
-                        {step}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ol>
-            </div>
-
-            {hostStatus.state === "starting" || hostStatus.state === "stopping" ? (
-              <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-3 text-xs text-frost-muted">
-                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-300" aria-hidden="true" />
+              <div
+                role="status"
+                className={cn(
+                  "flex items-start gap-2 rounded-xl border px-4 py-3 text-xs leading-relaxed",
+                  hostActive
+                    ? "border-frost-success/25 bg-frost-success/[0.06] text-frost-muted"
+                    : hostStarting || hostStoppingState
+                      ? "border-sky-400/25 bg-sky-400/[0.06] text-frost-muted"
+                      : "border-slate-800/80 bg-frost-bg/35 text-frost-muted",
+                )}
+              >
+                {hostStarting || hostStoppingState ? (
+                  <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-sky-300" aria-hidden="true" />
+                ) : hostActive ? (
+                  <Check className="mt-0.5 h-4 w-4 shrink-0 text-frost-success" strokeWidth={2} aria-hidden="true" />
+                ) : (
+                  <RadioTower className="mt-0.5 h-4 w-4 shrink-0 text-frost-muted" strokeWidth={1.9} aria-hidden="true" />
+                )}
                 <span>
-                  {hostStatus.state === "stopping"
-                    ? "Остановка раздачи…"
-                    : `Подготовка: ${HOST_STEPS[Math.max(0, stepIndex)]}…`}
+                  {hostStoppingState
+                    ? "Останавливаем раздачу…"
+                    : hostStatus.state === "starting"
+                      ? `Запускаем раздачу: ${HOST_STEPS[Math.max(0, stepIndex)].toLowerCase()}… Обычно это занимает около минуты.`
+                      : hostActive
+                        ? `Раздача активна${channelText ? ` · ${channelText.toLowerCase()}` : ""}. Друг может подключиться по приглашению.`
+                        : "Нажмите «Начать раздачу» — обычно запуск занимает около минуты."}
                 </span>
               </div>
-            ) : null}
+            </div>
 
             {hostError ? (
               <div
                 role="alert"
-                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
+                className="break-words rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
               >
                 {hostError}
               </div>
@@ -595,86 +590,93 @@ export function P2pPage() {
             {hostStatus.error && hostStatus.state === "error" && hostStatus.error !== hostError ? (
               <div
                 role="alert"
-                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
+                className="break-words rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
               >
-                {hostStatus.error}
+                {friendlyP2pMessage("P2P_UNREACHABLE", hostStatus.error)}
               </div>
             ) : null}
 
-            {hostWarning ? (
-              <div className="flex items-start gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-3 text-xs leading-relaxed text-frost-warning">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
-                <span>{hostWarning}</span>
+            {internetNotice ? (
+              <div className="flex items-start gap-2 rounded-xl border border-sky-400/20 bg-sky-400/[0.06] px-4 py-3 text-xs leading-relaxed text-frost-muted">
+                <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" strokeWidth={1.9} aria-hidden="true" />
+                <span>Раздача идёт через интернет — настраивать роутер не нужно.</span>
               </div>
             ) : null}
 
             {hostActive ? (
               <div className="space-y-3 rounded-xl border border-sky-400/25 bg-sky-400/[0.05] p-4">
-                <div>
-                  <div className="text-xs font-medium text-frost-muted">
-                    Код подключения
-                  </div>
-                  <div className="mt-2 flex items-center justify-between gap-3">
-                    <span className="select-all break-all font-mono text-xs text-frost-accent-hover">
-                      {hostStatus.code}
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="iconSm"
-                      aria-label="Копировать код подключения"
-                      title="Копировать код подключения"
-                      disabled={!hostStatus.code}
-                      onClick={() => hostStatus.code && void copyText(hostStatus.code, "Код")}
-                    >
-                      <Copy className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
-                    </Button>
-                  </div>
+                <div className="text-sm leading-relaxed text-frost-text">
+                  Друг получит копию сборки — доступ к остальным файлам не даётся.
                 </div>
-                <div className="border-t border-sky-400/15 pt-3">
-                  <div className="text-xs font-medium text-frost-muted">
-                    Прямая ссылка
-                  </div>
-                  <div className="mt-2 flex items-center justify-between gap-3">
-                    <span className="select-all break-all font-mono text-xs leading-relaxed text-frost-muted">
-                      {hostStatus.url}
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      icon={Link2}
-                      disabled={!hostStatus.url}
-                      onClick={() => hostStatus.url && void copyText(hostStatus.url, "Ссылка")}
-                    >
-                      Копировать
-                    </Button>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-1.5 border-t border-sky-400/15 pt-3">
+                <Button
+                  variant="primary"
+                  icon={Copy}
+                  className="w-full"
+                  disabled={!hostStatus.url && !hostStatus.code}
+                  onClick={() => void copyText(invitationText, "Текст приглашения")}
+                >
+                  Скопировать приглашение
+                </Button>
+                <p className="text-xs leading-relaxed text-frost-muted">
+                  В приглашении уже есть готовая ссылка и подсказка, куда её вставить.
+                </p>
+                <div className="flex flex-wrap gap-1.5">
                   {channelText ? <Badge tone="accent">{channelText}</Badge> : null}
                   <Badge tone="neutral">
                     Файлов: {hostStatus.filesCount} · {formatBytes(hostStatus.filesBytes)}
                   </Badge>
                 </div>
+                <details className="group rounded-lg border border-slate-800/80 bg-frost-bg/35">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-xs font-medium text-frost-muted transition-colors hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 [&::-webkit-details-marker]:hidden">
+                    <span>Подробнее: код и ссылка</span>
+                    <ChevronDown
+                      className="h-4 w-4 shrink-0 transition-transform duration-150 group-open:rotate-180"
+                      strokeWidth={1.9}
+                      aria-hidden="true"
+                    />
+                  </summary>
+                  <div className="space-y-3 border-t border-slate-800/60 p-3">
+                    <div>
+                      <div className="text-xs font-medium text-frost-muted">Код подключения</div>
+                      <div className="mt-2 flex items-start justify-between gap-3">
+                        <span className="min-w-0 select-all break-all font-mono text-xs text-frost-accent-hover">
+                          {hostStatus.code}
+                        </span>
+                        <Button
+                          variant="secondary"
+                          size="iconSm"
+                          aria-label="Копировать код подключения"
+                          title="Копировать код подключения"
+                          disabled={!hostStatus.code}
+                          onClick={() => hostStatus.code && void copyText(hostStatus.code, "Код")}
+                        >
+                          <Copy className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="border-t border-slate-800/60 pt-3">
+                      <div className="text-xs font-medium text-frost-muted">Прямая ссылка</div>
+                      <div className="mt-2 flex items-start justify-between gap-3">
+                        <span className="min-w-0 select-all break-all font-mono text-xs leading-relaxed text-frost-muted">
+                          {hostStatus.url}
+                        </span>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          icon={Link2}
+                          disabled={!hostStatus.url}
+                          onClick={() => hostStatus.url && void copyText(hostStatus.url, "Ссылка")}
+                        >
+                          Копировать
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </div>
             ) : (
-              <div className="rounded-xl border border-dashed border-slate-800/80 bg-frost-bg/25 px-4 py-4">
-                <div className="text-xs font-medium text-frost-muted">
-                  Код подключения
-                </div>
-                <div className="mt-2 flex items-center justify-between gap-3">
-                  <span className="font-mono text-xs text-frost-muted">
-                    Появится после запуска раздачи
-                  </span>
-                  <Button
-                    variant="ghost"
-                    size="iconSm"
-                    disabled
-                    aria-label="Копировать код подключения (раздача не запущена)"
-                    title="Копирование станет доступно после запуска раздачи"
-                  >
-                    <Copy className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
-                  </Button>
-                </div>
+              <div className="rounded-xl border border-dashed border-slate-800/80 bg-frost-bg/25 px-4 py-4 text-xs leading-relaxed text-frost-muted">
+                После запуска здесь появится кнопка «Скопировать приглашение» — одна ссылка для друга.
               </div>
             )}
 
@@ -736,11 +738,11 @@ export function P2pPage() {
           </div>
         </Card>
 
-        <Card className="p-5">
+        <Card className="min-w-0 p-5">
           <CardHeader
             icon={Download}
             title="Подключиться по коду"
-            description="Введите код или ссылку друга, чтобы получить сборку и запустить её."
+            description="Вставьте приглашение от друга, чтобы получить сборку и запустить её."
             action={
               clientStatus.state !== "idle" && clientStatus.state !== "error" ? (
                 <Badge tone={clientStatus.state === "done" ? "success" : "accent"}>
@@ -762,9 +764,9 @@ export function P2pPage() {
 
           <div className="mt-5 space-y-4">
             <Field
-              label="Код или ссылка"
+              label="Приглашение, код или ссылка"
               htmlFor="p2p-join-code"
-              hint="Попросите друга скопировать код раздачи."
+              hint="Попросите друга нажать «Скопировать приглашение» и вставьте сюда всё сообщение."
             >
               <Input
                 id="p2p-join-code"
@@ -774,7 +776,7 @@ export function P2pPage() {
                   resetClientOutput();
                 }}
                 disabled={joining || launchingGame}
-                placeholder="Код или ссылка"
+                placeholder="Вставьте приглашение, код или ссылку…"
                 className="font-mono text-xs"
                 autoComplete="off"
                 spellCheck={false}
@@ -985,7 +987,7 @@ export function P2pPage() {
             ) : previewError ? (
               <div
                 role="alert"
-                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
+                className="break-words rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
               >
                 {previewError}
               </div>
@@ -1012,7 +1014,7 @@ export function P2pPage() {
             {joinError ? (
               <div
                 role="alert"
-                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
+                className="break-words rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
               >
                 {joinError}
               </div>
@@ -1023,7 +1025,7 @@ export function P2pPage() {
                 variant="secondary"
                 icon={RefreshCw}
                 loading={previewing}
-                disabled={!joinCode.trim() || previewing || joining || launchingGame}
+                disabled={!extractShareCode(joinCode) || previewing || joining || launchingGame}
                 onClick={() => void handlePreview()}
               >
                 Проверить
@@ -1034,7 +1036,7 @@ export function P2pPage() {
                 loading={joining || launchingGame}
                 disabled={
                   !preview ||
-                  !joinCode.trim() ||
+                  !extractShareCode(joinCode) ||
                   previewing ||
                   joining ||
                   launchingGame ||

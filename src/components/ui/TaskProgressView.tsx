@@ -71,6 +71,9 @@ export interface TaskProgressViewProps {
 export function TaskProgressView({ task, onCancel, cancelling = false, className }: TaskProgressViewProps) {
   const active = !["done", "error", "cancelled"].includes(task.stage);
   const percent = task.percent;
+  // Пока задача активна, не показываем 100% раньше времени (например, 99.6% округлялось в 100%).
+  const shownPercent =
+    percent === null ? null : active ? Math.min(99, Math.floor(percent)) : Math.round(percent);
   const bytes =
     task.bytesDone !== null && task.bytesTotal !== null
       ? `${formatBytes(task.bytesDone)} из ${formatBytes(task.bytesTotal)}`
@@ -87,8 +90,8 @@ export function TaskProgressView({ task, onCancel, cancelling = false, className
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {percent !== null ? (
-            <span className="font-mono text-xs tabular-nums text-sky-300">{Math.round(percent)}%</span>
+          {shownPercent !== null ? (
+            <span className="font-mono text-xs tabular-nums text-sky-300">{shownPercent}%</span>
           ) : null}
           {onCancel && active ? (
             <Button
@@ -106,7 +109,7 @@ export function TaskProgressView({ task, onCancel, cancelling = false, className
       </div>
       <ProgressBar
         className="mt-3"
-        value={percent ?? 0}
+        value={shownPercent ?? 0}
         indeterminate={percent === null && active}
         label={`${task.label}: ${taskStageLabel(task.stage)}`}
       />

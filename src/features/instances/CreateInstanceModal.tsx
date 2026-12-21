@@ -12,7 +12,6 @@ import { Button } from "../../components/ui/Button";
 import { Field, Input, Select } from "../../components/ui/Form";
 import { Modal } from "../../components/ui/Modal";
 import { TaskProgressView } from "../../components/ui/TaskProgressView";
-import { useToast } from "../../components/ui/Toast";
 import { useTaskProgress } from "../../context/TaskProgressContext";
 import { useResource } from "../../hooks/useResource";
 import { cn } from "../../lib/format";
@@ -23,27 +22,27 @@ const LOADER_OPTIONS: Array<{ kind: LoaderKind; label: string; description: stri
   {
     kind: "vanilla",
     label: "Vanilla",
-    description: "Чистая версия Minecraft без модовых загрузчиков",
+    description: "Чистая версия Minecraft без модов",
   },
   {
     kind: "fabric",
     label: "Fabric",
-    description: "Лёгкий загрузчик модов и оптимизаций",
+    description: "Рекомендуется для большинства модов и оптимизации",
   },
   {
     kind: "quilt",
     label: "Quilt",
-    description: "Современный загрузчик на основе Fabric",
+    description: "Похож на Fabric — для модов, собранных под Quilt",
   },
   {
     kind: "forge",
     label: "Forge",
-    description: "Классический загрузчик крупных модпаков",
+    description: "Для больших модпаков и старых модов",
   },
   {
     kind: "neoforge",
     label: "NeoForge",
-    description: "Форк Forge для новых версий Minecraft",
+    description: "Современный Forge для новых версий Minecraft",
   },
 ];
 
@@ -58,7 +57,6 @@ export interface CreateInstanceModalProps {
 }
 
 export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstanceModalProps) {
-  const { push } = useToast();
   const { tasks } = useTaskProgress();
   const [name, setName] = useState("");
   const [version, setVersion] = useState("");
@@ -199,14 +197,7 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
         loaderVersion: loaderKind === "vanilla" ? null : trimmedLoader,
         taskId,
       });
-      push({
-        tone: "success",
-        title: "Сборка создана",
-        description:
-          loaderKind === "vanilla"
-            ? `«${created.name}» на Minecraft ${created.minecraftVersion} готова к запуску.`
-            : `«${created.name}» на Minecraft ${created.minecraftVersion} с ${loaderLabel(loaderKind)} ${trimmedLoader}.`,
-      });
+      // Тост «Сборка создана» показывает родительский экран (onCreated) — без дублей.
       onCreated(created);
     } catch (reason) {
       const appError = toAppError(reason);
@@ -341,9 +332,10 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
               invalid={Boolean(error) && !version}
             >
               {versionOptions.length === 0 ? <option value="">Нет доступных версий</option> : null}
-              {versionOptions.map((item) => (
+              {versionOptions.map((item, index) => (
                 <option key={item.id} value={item.id}>
                   {item.id}
+                  {index === 0 ? " · рекомендуется" : ""}
                 </option>
               ))}
             </Select>
@@ -406,26 +398,30 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
                     aria-checked={active}
                     tabIndex={active ? 0 : -1}
                     disabled={submitting}
-                    title={item.description}
                     onClick={() => selectLoader(item.kind)}
                     className={cn(
-                      "flex items-center justify-between gap-2 rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-60",
+                      "flex flex-col items-start gap-2 rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-60",
                       active
                         ? "border-sky-400/40 bg-sky-400/[0.07] text-frost-text"
                         : "border-slate-800/80 bg-frost-bg/35 text-frost-muted hover:border-sky-400/30 hover:text-frost-text",
                     )}
                   >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <Layers
-                        className={cn("h-4 w-4 shrink-0", active ? "text-sky-300" : "text-frost-muted")}
-                        strokeWidth={1.9}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate text-sm font-medium">{item.label}</span>
+                    <span className="flex w-full items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Layers
+                          className={cn("h-4 w-4 shrink-0", active ? "text-sky-300" : "text-frost-muted")}
+                          strokeWidth={1.9}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-sm font-medium">{item.label}</span>
+                      </span>
+                      {active ? (
+                        <Check className="h-4 w-4 shrink-0 text-sky-300" strokeWidth={2} aria-hidden="true" />
+                      ) : null}
                     </span>
-                    {active ? (
-                      <Check className="h-4 w-4 shrink-0 text-sky-300" strokeWidth={2} aria-hidden="true" />
-                    ) : null}
+                    <span className="block text-xs leading-snug text-frost-muted">
+                      {item.description}
+                    </span>
                   </button>
                 );
               })}

@@ -2,6 +2,8 @@ import { memo, useCallback, useEffect, useId, useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  AlertTriangle,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -9,18 +11,20 @@ import {
   Image,
   KeyRound,
   Layers,
+  Loader2,
   Package,
   RefreshCw,
   Search,
   Sparkles,
   Users,
+  WifiOff,
   type LucideIcon,
 } from "lucide-react";
 
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
-import { EmptyState, ErrorState, Skeleton } from "../../components/ui/Feedback";
+import { Badge, EmptyState, Skeleton } from "../../components/ui/Feedback";
 import { Input, Select } from "../../components/ui/Form";
 import { Tabs, tabPanelProps, type TabItem } from "../../components/ui/Tabs";
 import { useToast } from "../../components/ui/Toast";
@@ -56,6 +60,7 @@ const TAB_INFO: Record<
     contentType: ContentType;
     icon: LucideIcon;
     searchPlaceholder: string;
+    loadingLabel: string;
     emptyTitle: string;
     emptyDescription: string;
   }
@@ -64,6 +69,7 @@ const TAB_INFO: Record<
     contentType: "mod",
     icon: Package,
     searchPlaceholder: "Поиск модов по названию или описанию…",
+    loadingLabel: "Загружаем моды…",
     emptyTitle: "Моды не найдены",
     emptyDescription: "Измените запрос или выберите другую сборку.",
   },
@@ -71,6 +77,7 @@ const TAB_INFO: Record<
     contentType: "modpack",
     icon: Layers,
     searchPlaceholder: "Поиск модпаков…",
+    loadingLabel: "Загружаем модпаки…",
     emptyTitle: "Модпаки не найдены",
     emptyDescription: "Измените запрос или импортируйте модпак из файла.",
   },
@@ -78,6 +85,7 @@ const TAB_INFO: Record<
     contentType: "resourcepack",
     icon: Image,
     searchPlaceholder: "Поиск ресурспаков…",
+    loadingLabel: "Загружаем ресурспаки…",
     emptyTitle: "Ресурспаки не найдены",
     emptyDescription: "Измените запрос или выберите другую сборку.",
   },
@@ -85,6 +93,7 @@ const TAB_INFO: Record<
     contentType: "shader",
     icon: Sparkles,
     searchPlaceholder: "Поиск шейдеров…",
+    loadingLabel: "Загружаем шейдеры…",
     emptyTitle: "Шейдеры не найдены",
     emptyDescription: "Измените запрос или выберите другую сборку.",
   },
@@ -107,9 +116,13 @@ function sourceLabel(source: CatalogSource): string {
 const ProjectCard = memo(function ProjectCard({
   project,
   onOpen,
+  compatible,
+  installed,
 }: {
   project: CatalogProjectSummary;
   onOpen: (project: CatalogProjectSummary) => void;
+  compatible: boolean;
+  installed: boolean;
 }) {
   const categories = project.categories.slice(0, 3).join(" · ");
   return (
@@ -128,6 +141,21 @@ const ProjectCard = memo(function ProjectCard({
           {sourceLabel(project.source)}
         </span>
       </div>
+
+      {compatible || installed ? (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          {compatible ? (
+            <Badge tone="accent" icon={CheckCircle2}>
+              Совместимо
+            </Badge>
+          ) : null}
+          {installed ? (
+            <Badge tone="success" icon={CheckCircle2}>
+              Установлено
+            </Badge>
+          ) : null}
+        </div>
+      ) : null}
 
       <p className="mt-3 line-clamp-2 min-h-[2.5rem] text-xs leading-relaxed text-frost-muted" title={project.description}>
         {project.description || "Описание не указано."}
@@ -242,6 +270,19 @@ export function CatalogPage() {
     [contentType, debouncedQuery, instanceId, sourceFilter, offset],
   );
   useDataChanged(["config"], searchResource.reload);
+
+  const installedResource = useResource(
+    () => (instanceId ? api.catalogListInstalled(instanceId) : Promise.resolve([])),
+    [instanceId],
+  );
+  useDataChanged(["mods"], installedResource.reload);
+  const installedKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const file of installedResource.data ?? []) {
+      if (file.projectId && file.source) keys.add(`${file.source}:${file.projectId}`);
+    }
+    return keys;
+  }, [installedResource.data]);
 
   // Внешнее изменение URL (назад/вперёд, ссылка) синхронизирует поле поиска.
   useEffect(() => {
@@ -378,7 +419,7 @@ export function CatalogPage() {
         }
       />
 
-      {cfStatus ? (
+      {cfStatus && !searchResource.error ? (
         cfStatus.enabled ? (
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-frost-card/60 px-4 py-3 text-sm text-frost-muted">
             <span className="inline-flex items-center gap-2">
@@ -425,7 +466,7 @@ export function CatalogPage() {
         )
       ) : null}
 
-      {modrinthMessage ? (
+      {modrinthMessage && data ? (
         <div className="mb-5 flex items-start gap-2 rounded-2xl border border-frost-warning/25 bg-frost-warning/[0.05] px-4 py-3 text-xs leading-relaxed text-frost-warning">
           <RefreshCw className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
           <span>{modrinthMessage}</span>
@@ -499,16 +540,43 @@ export function CatalogPage() {
 
         <div {...tabPanelProps(tabsIdBase, activeTab)} className="p-5 focus-visible:outline-none sm:p-6">
           {searchResource.error && !data ? (
-            <ErrorState
-              error={searchResource.error}
-              onRetry={searchResource.reload}
-              title="Не удалось выполнить поиск по каталогу"
+            <EmptyState
+              icon={searchResource.error.code === "NETWORK_ERROR" ? WifiOff : AlertTriangle}
+              title={
+                searchResource.error.code === "NETWORK_ERROR"
+                  ? "Нет подключения к интернету"
+                  : "Не удалось загрузить каталог"
+              }
+              description={
+                searchResource.error.code === "NETWORK_ERROR"
+                  ? "Проверьте подключение к сети — и каталог снова оживёт."
+                  : searchResource.error.message
+              }
+              action={
+                <Button
+                  variant="primary"
+                  icon={RefreshCw}
+                  loading={searchResource.loading}
+                  onClick={searchResource.reload}
+                >
+                  Повторить
+                </Button>
+              }
             />
           ) : initialLoading ? (
-            <div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
-              {Array.from({ length: 6 }).map((_, index) => (
-                <CatalogCardSkeleton key={index} />
-              ))}
+            <div className="space-y-4">
+              <div
+                role="status"
+                className="flex items-center gap-2 text-sm text-frost-muted"
+              >
+                <Loader2 className="h-4 w-4 animate-spin text-sky-300" aria-hidden="true" />
+                {meta.loadingLabel}
+              </div>
+              <div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
+                {Array.from({ length: 6 }).map((_, index) => (
+                  <CatalogCardSkeleton key={index} />
+                ))}
+              </div>
             </div>
           ) : items.length === 0 ? (
             <EmptyState
@@ -547,6 +615,8 @@ export function CatalogPage() {
                   <ProjectCard
                     key={`${project.source}-${project.id}`}
                     project={project}
+                    compatible={Boolean(instanceId) && activeTab !== "modpacks"}
+                    installed={installedKeys.has(`${project.source}:${project.id}`)}
                     onOpen={openProject}
                   />
                 ))}
@@ -600,7 +670,10 @@ export function CatalogPage() {
         targetInstance={targetInstance}
         hasInstances={instances.length > 0}
         onClose={() => setSelectedProject(null)}
-        onInstalled={() => searchResource.reload()}
+        onInstalled={() => {
+          searchResource.reload();
+          installedResource.reload();
+        }}
         onModpackInstalled={(created) => navigate(`/instances/${created.id}`)}
       />
 

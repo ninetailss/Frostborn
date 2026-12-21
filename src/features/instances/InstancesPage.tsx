@@ -3,7 +3,6 @@ import { Link, useNavigate } from "react-router-dom";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
-  Boxes,
   ChevronRight,
   Clock3,
   FolderInput,
@@ -14,6 +13,8 @@ import {
   SearchX,
   Timer,
   Trash2,
+  UserPlus,
+  UserRound,
   X,
 } from "lucide-react";
 
@@ -27,11 +28,13 @@ import { useToast } from "../../components/ui/Toast";
 import { useDataChanged } from "../../hooks/useDataChanged";
 import { useResource } from "../../hooks/useResource";
 import { useShellActions } from "../../hooks/useShellActions";
-import { formatDate, formatPlaytime, loaderLabel, monogram } from "../../lib/format";
+import { cn, formatDate, formatPlaytime, loaderLabel, monogram } from "../../lib/format";
 import { api, toAppError } from "../../lib/ipc";
-import type { InstanceDetail } from "../../lib/types";
+import type { AccountsView, InstanceDetail } from "../../lib/types";
+import { AddOfflineModal } from "../accounts/AddOfflineModal";
 import { CreateInstanceModal } from "./CreateInstanceModal";
 import { ImportModal } from "./ImportModal";
+import { QuickStart } from "./QuickStart";
 
 export function InstancesPage() {
   const { push } = useToast();
@@ -39,9 +42,12 @@ export function InstancesPage() {
   const navigate = useNavigate();
   const resource = useResource(() => api.listInstances(), []);
   useDataChanged(["instances"], resource.reload);
+  const accountsResource = useResource<AccountsView>(() => api.listAccounts(), []);
+  useDataChanged(["accounts"], accountsResource.reload);
 
   const [search, setSearch] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [offlineOpen, setOfflineOpen] = useState(false);
   const [importPath, setImportPath] = useState<string | null>(null);
   const [importPicking, setImportPicking] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<InstanceDetail | null>(null);
@@ -51,6 +57,8 @@ export function InstancesPage() {
 
   const instances = resource.data?.instances ?? [];
   const warnings = resource.data?.warnings ?? [];
+  const accounts = accountsResource.data?.accounts ?? null;
+  const needsAccount = accounts !== null && accounts.length === 0;
   const deferredSearch = useDeferredValue(search);
 
   const filtered = useMemo(() => {
@@ -188,6 +196,34 @@ export function InstancesPage() {
         }
       />
 
+      {needsAccount ? (
+        <div
+          role="status"
+          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-400/20 bg-sky-400/[0.06] px-4 py-3.5"
+        >
+          <div className="flex min-w-0 items-start gap-3">
+            <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-sky-400/20 bg-sky-400/10 text-sky-300">
+              <UserRound className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
+            </span>
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-frost-text">Введите ник для игры</div>
+              <p className="mt-0.5 text-xs leading-relaxed text-frost-muted">
+                Он нужен для запуска. Это локальный профиль без пароля и регистрации — займёт пару
+                секунд.
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="primary"
+            size="sm"
+            icon={UserPlus}
+            onClick={() => setOfflineOpen(true)}
+          >
+            Ввести ник
+          </Button>
+        </div>
+      ) : null}
+
       {resource.error && resource.data ? (
         <ErrorState
           error={resource.error}
@@ -241,16 +277,7 @@ export function InstancesPage() {
           ))}
         </div>
       ) : instances.length === 0 ? (
-        <EmptyState
-          icon={Boxes}
-          title="Пока нет сборок"
-          description="Создайте первую сборку: укажите название, версию Minecraft и загрузчик. Java и файлы игры подготовятся автоматически."
-          action={
-            <Button variant="primary" icon={Plus} onClick={() => setCreateOpen(true)}>
-              Создать сборку
-            </Button>
-          }
-        />
+        <QuickStart hasAccount={accounts ? accounts.length > 0 : false} onCreateManual={() => setCreateOpen(true)} />
       ) : (
         <>
           <Card className="mb-5 flex flex-wrap items-center gap-3 px-4 py-3">
@@ -315,6 +342,20 @@ export function InstancesPage() {
       )}
 
       <CreateInstanceModal open={createOpen} onClose={() => setCreateOpen(false)} onCreated={handleCreated} />
+
+      <AddOfflineModal
+        open={offlineOpen}
+        onClose={() => setOfflineOpen(false)}
+        onAdded={(view) => {
+          accountsResource.setData(view);
+          setOfflineOpen(false);
+          push({
+            tone: "success",
+            title: "Ник сохранён",
+            description: "Аккаунт выбран активным — можно запускать игру.",
+          });
+        }}
+      />
 
       {importPath ? (
         <ImportModal
@@ -393,6 +434,17 @@ const InstanceCard = memo(function InstanceCard({
     instance.loader.kind === "vanilla"
       ? loaderLabel(instance.loader.kind)
       : `${loaderLabel(instance.loader.kind)} ${instance.loader.version ?? ""}`.trim();
+  const lastFailed = Boolean(
+    instance.lastSession &&
+      !instance.lastSession.stoppedByUser &&
+      instance.lastSession.exitCode !== null &&
+      instance.lastSession.exitCode !== 0,
+  );
+  const playLabel = instance.running
+    ? instance.gameReady
+      ? "Игра запущена"
+      : "Запуск игры…"
+    : "Играть";
 
   return (
     <Card className="group flex flex-col p-5 transition-[border-color,transform] duration-150 ease-out hover:-translate-y-px hover:border-sky-400/30">
@@ -430,11 +482,17 @@ const InstanceCard = memo(function InstanceCard({
 
       <div className="mt-4 space-y-2 text-xs text-frost-muted">
         <div className="flex items-center gap-2">
-          <Clock3 className="h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
-          <span className="truncate">
-            {instance.lastPlayedAt
-              ? `Последний запуск: ${formatDate(instance.lastPlayedAt)}`
-              : "Ещё не запускалась"}
+          {lastFailed ? (
+            <AlertTriangle className="h-4 w-4 shrink-0 text-frost-danger" strokeWidth={1.9} aria-hidden="true" />
+          ) : (
+            <Clock3 className="h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+          )}
+          <span className={cn("truncate", lastFailed && "text-frost-danger")}>
+            {lastFailed
+              ? "Последний запуск завершился с ошибкой"
+              : instance.lastPlayedAt
+                ? `Последний запуск: ${formatDate(instance.lastPlayedAt)}`
+                : "Ещё не запускалась"}
           </span>
         </div>
         <div className="flex items-center gap-2">
@@ -452,7 +510,9 @@ const InstanceCard = memo(function InstanceCard({
           className="min-w-0 flex-1"
           title={
             instance.running
-              ? "Игра запущена — открыть консоль"
+              ? instance.gameReady
+                ? "Игра запущена — открыть консоль"
+                : "Игра запускается — открыть консоль"
               : "Запустить игру"
           }
         >
@@ -461,9 +521,15 @@ const InstanceCard = memo(function InstanceCard({
             icon={Play}
             className="w-full"
             onClick={() => onPlay(instance)}
-            aria-label={instance.running ? "Игра запущена — открыть консоль" : "Играть"}
+            aria-label={
+              instance.running
+                ? instance.gameReady
+                  ? "Игра запущена — открыть консоль"
+                  : "Запуск игры — открыть консоль"
+                : "Играть"
+            }
           >
-            {instance.running ? "Игра запущена" : "Играть"}
+            {playLabel}
           </Button>
         </span>
         <Button

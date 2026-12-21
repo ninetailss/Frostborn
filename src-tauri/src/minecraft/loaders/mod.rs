@@ -22,8 +22,7 @@ use crate::events::entities;
 use crate::java;
 use crate::minecraft::download::{download_jobs, DownloadJob};
 use crate::minecraft::version::{
-    ensure_vanilla_json_in, game_dir_for_instance, merge_versions, read_version_json,
-    version_json_path, VersionJson,
+    ensure_vanilla_json_in, merge_versions, read_version_json, version_json_path, VersionJson,
 };
 use crate::paths::parse_instance_id;
 use crate::state::AppState;
@@ -398,13 +397,13 @@ async fn install_and_merge(
     reporter.check_cancelled()?;
     let version = validate_loader_version(version)?;
     let version = version.as_str();
-    let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
+    let shared_dir = state.paths.shared_minecraft_dir();
     let mc_version = instance.minecraft_version.clone();
     reporter.set_stage(
         "preparing",
         Some(&format!("Получение Vanilla-профиля {mc_version}…")),
     );
-    let vanilla = ensure_vanilla_json_in(state, &game_dir, &mc_version).await?;
+    let vanilla = ensure_vanilla_json_in(state, &shared_dir, &mc_version).await?;
     let resolved_id = resolved_version_id(kind, &mc_version, version);
 
     let child = match kind {
@@ -412,11 +411,11 @@ async fn install_and_merge(
         LoaderKind::Quilt => quilt::fetch_profile(state, &mc_version, version).await?,
         LoaderKind::Forge => {
             let url = forge::installer_url(&mc_version, version);
-            install_via_installer(state, &game_dir, kind, &mc_version, version, &url, "Forge", &resolved_id, reporter).await?
+            install_via_installer(state, &shared_dir, kind, &mc_version, version, &url, "Forge", &resolved_id, reporter).await?
         }
         LoaderKind::Neoforge => {
             let url = neoforge::installer_url(&mc_version, version);
-            install_via_installer(state, &game_dir, kind, &mc_version, version, &url, "NeoForge", &resolved_id, reporter).await?
+            install_via_installer(state, &shared_dir, kind, &mc_version, version, &url, "NeoForge", &resolved_id, reporter).await?
         }
         LoaderKind::Vanilla => unreachable!(),
     };
@@ -428,7 +427,7 @@ async fn install_and_merge(
             "Слитый профиль загрузчика не содержит mainClass.",
         ));
     }
-    let path = version_json_path(&game_dir, &resolved_id);
+    let path = version_json_path(&shared_dir, &resolved_id);
     reporter.set_stage("installing", Some("Сохранение профиля запуска…"));
     storage::write_json(&path, &merged, false).map_err(|err| {
         AppError::coded_details(
@@ -555,9 +554,9 @@ pub async fn ensure_loader_for_launch(
     if instance.loader.kind == LoaderKind::Vanilla {
         return Ok(instance);
     }
-    let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
+    let shared_dir = state.paths.shared_minecraft_dir();
     if let Some(resolved_id) = &instance.loader.resolved_version_id {
-        let path = version_json_path(&game_dir, resolved_id);
+        let path = version_json_path(&shared_dir, resolved_id);
         if let Ok(json) = read_version_json(&path) {
             if json.main_class.is_some() {
                 return Ok(instance);

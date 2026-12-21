@@ -16,7 +16,7 @@ pub struct ShareTarget {
 fn invalid_code(details: impl Into<String>) -> AppError {
     AppError::coded_details(
         "P2P_INVALID_CODE",
-        "Некорректный код или ссылка подключения. Ожидается код fb1_… либо ссылка http(s)://…/s/<токен>/.",
+        "Похоже, ссылка или код скопированы не полностью. Скопируйте приглашение целиком или попросите другое.",
         details,
     )
 }

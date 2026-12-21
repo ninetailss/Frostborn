@@ -97,7 +97,7 @@ async fn fetch_manifest(state: &AppState, target: &ShareTarget) -> Result<P2pMan
         .map_err(|err| {
             AppError::coded_details(
                 "P2P_UNREACHABLE",
-                "Не удалось подключиться к хосту P2P. Проверьте код или ссылку и доступность интернета.",
+                "Не удалось подключиться. Проверьте, что друг ещё раздаёт сборку, и доступность интернета.",
                 err.to_string(),
             )
         })?;
@@ -106,7 +106,7 @@ async fn fetch_manifest(state: &AppState, target: &ShareTarget) -> Result<P2pMan
         return Err(AppError::coded_details(
             "P2P_UNREACHABLE",
             format!(
-                "Хост P2P вернул ошибку {}. Возможно, раздача остановлена или ссылка устарела.",
+                "Не удалось получить данные раздачи (ошибка {}). Возможно, раздача остановлена или ссылка устарела.",
                 status.as_u16()
             ),
             format!("HTTP {}", status.as_u16()),

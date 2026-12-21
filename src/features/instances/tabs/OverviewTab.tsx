@@ -169,7 +169,7 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
                 tone="warning"
                 icon={AlertCircle}
                 title="Последний запуск завершился с ошибкой"
-                description="Откройте «Консоль», чтобы увидеть разбор ошибки, подозреваемые моды и рекомендации."
+                description="Откройте «Консоль»: разбор ошибки показан сверху, с кнопкой исправления."
                 action={
                   <Link
                     to={`/instances/${instance.id}?tab=console`}
@@ -251,8 +251,8 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
               title="Сохранить в «Мои привычки»"
               description={
                 habitsSnapshot
-                  ? `Снимок от ${formatDate(habitsSnapshot.capturedAt)} · сборка «${habitsSnapshot.sourceInstanceName}» · ресурспаков: ${habitsSnapshot.resourcepackCount}. Новое сохранение заменит снимок.`
-                  : "Сохранить настройки, серверы и ресурспаки для новых сборок."
+                  ? `Сохранено ${formatDate(habitsSnapshot.capturedAt)} · сборка «${habitsSnapshot.sourceInstanceName}» · ресурспаков: ${habitsSnapshot.resourcepackCount}. Новое сохранение заменит прошлое.`
+                  : "Сохранить настройки игры, серверы и ресурспаки, чтобы новые сборки сразу были с ними."
               }
               action={
                 <Button
@@ -262,12 +262,12 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
                   disabled={instance.running}
                   title={
                     instance.running
-                      ? "Остановите игру, чтобы сохранить снимок"
+                      ? "Остановите игру, чтобы сохранить привычки"
                       : "Сохранить настройки, серверы и ресурспаки в «Мои привычки»"
                   }
                   onClick={() => setHabitsOpen(true)}
                 >
-                  {habitsSnapshot ? "Обновить снимок" : "Сохранить"}
+                  {habitsSnapshot ? "Обновить" : "Сохранить"}
                 </Button>
               }
             />
@@ -363,7 +363,7 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
         setHabitsOpen(false);
         push({
           tone: "success",
-          title: "Снимок «Мои привычки» сохранён",
+          title: "«Мои привычки» сохранены",
           description: `Источник: «${snapshot.sourceInstanceName}» · ресурспаков: ${snapshot.resourcepackCount}.`,
         });
       }}

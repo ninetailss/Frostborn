@@ -172,6 +172,8 @@ export interface InstancePaths {
 export interface InstanceDetail extends InstanceDto {
   paths: InstancePaths;
   running: boolean;
+  /** Игровое окно инициализировано (только при running = true). */
+  gameReady: boolean;
 }
 
 export interface InstanceListResult {
@@ -315,11 +317,13 @@ export interface CrashAnalysis {
   logPath: string | null;
   exitCode: number | null;
   analyzedAt: string;
+  requiredJavaMajor: number | null;
 }
 
 export interface SessionSummary {
   sessionId: string;
   running: boolean;
+  ready: boolean;
   startedAt: string;
   exitCode: number | null;
   stoppedByUser: boolean;
@@ -557,6 +561,8 @@ export interface InstalledFile {
   projectId: string | null;
   versionId: string | null;
   versionNumber: string | null;
+  /** Человеческое название мода из его метаданных (например, «Sodium»). */
+  displayName: string | null;
 }
 
 export interface ModUpdate {

@@ -65,6 +65,7 @@ impl Platform {
 pub struct LaunchArgContext {
     pub game_dir: PathBuf,
     pub assets_root: PathBuf,
+    pub libraries_dir: PathBuf,
     pub natives_dir: PathBuf,
     pub launcher_name: String,
     pub launcher_version: String,
@@ -317,7 +318,7 @@ pub fn build_launch_plan(
     placeholders.insert("resolution_width".to_string(), ctx.window.width.to_string());
     placeholders.insert("resolution_height".to_string(), ctx.window.height.to_string());
     placeholders.insert("quickPlayMultiplayer".to_string(), quick_join_value);
-    placeholders.insert("library_directory".to_string(), path_string(&ctx.game_dir.join("libraries")));
+    placeholders.insert("library_directory".to_string(), path_string(&ctx.libraries_dir));
     placeholders.insert("classpath_separator".to_string(), platform.path_separator.clone());
     // Плейсхолдеры официальных профилей 1.20+: XUID аккаунта Microsoft и clientId лаунчера.
     placeholders.insert("auth_xuid".to_string(), ctx.account.xuid.clone());
@@ -441,7 +442,8 @@ mod tests {
     fn ctx(version: &str) -> LaunchArgContext {
         LaunchArgContext {
             game_dir: PathBuf::from("C:/game/.minecraft"),
-            assets_root: PathBuf::from("C:/game/.minecraft/assets"),
+            assets_root: PathBuf::from("C:/data/shared/minecraft/assets"),
+            libraries_dir: PathBuf::from("C:/data/shared/minecraft/libraries"),
             natives_dir: PathBuf::from("C:/game/.minecraft/natives"),
             launcher_name: "Frostborn".to_string(),
             launcher_version: "0.1.0".to_string(),
@@ -543,6 +545,7 @@ mod tests {
         assert!(joined.contains("--userProperties {}"));
         assert!(joined.contains("--width 1280 --height 720"));
         assert!(joined.contains("--quickPlayMultiplayer mc.example.org:25565"));
+        assert!(joined.contains("--assetsDir C:/data/shared/minecraft/assets"));
         assert!(!joined.contains("--demo"));
         assert!(!joined.contains("${"));
     }

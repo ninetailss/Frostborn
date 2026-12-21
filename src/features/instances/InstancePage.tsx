@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
   ArrowLeft,
   FolderOpen,
@@ -32,6 +33,7 @@ import {
   loaderLabel,
   monogram,
 } from "../../lib/format";
+import { onGameState } from "../../lib/events";
 import { api, findLaunchAccount, toAppError } from "../../lib/ipc";
 import type { AccountsView, InstanceDetail } from "../../lib/types";
 import { ConsoleTab } from "./tabs/ConsoleTab";
@@ -64,6 +66,26 @@ export function InstancePage() {
   const accountsResource = useResource<AccountsView>(() => api.listAccounts(), []);
   useDataChanged(["instances"], resource.reload);
   useDataChanged(["accounts"], accountsResource.reload);
+
+  // Статус игры (запуск → окно готово → завершение/краш) приходит событием: обновляем шапку.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    onGameState((event) => {
+      if (disposed || event.instanceId !== instanceId) return;
+      resource.reload();
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instanceId]);
 
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteText, setDeleteText] = useState("");
@@ -288,6 +310,12 @@ export function InstancePage() {
                 {dto.lastPlayedAt
                   ? `Последний запуск: ${formatDate(dto.lastPlayedAt)}`
                   : "Ещё не запускалась"}
+                {dto.lastSession &&
+                !dto.lastSession.stoppedByUser &&
+                dto.lastSession.exitCode !== null &&
+                dto.lastSession.exitCode !== 0 ? (
+                  <span className="text-frost-danger"> · Завершился с ошибкой</span>
+                ) : null}
                 {dto.playtimeSeconds > 0 ? ` · В игре: ${formatPlaytime(dto.playtimeSeconds)}` : ""}
               </p>
             </div>
@@ -318,8 +346,15 @@ export function InstancePage() {
             </Button>
             {instance.running ? (
               <>
-                <Button variant="primary" size="lg" disabled icon={Play} className="min-w-[148px]">
-                  Игра запущена
+                <Button
+                  variant="primary"
+                  size="lg"
+                  disabled
+                  icon={Play}
+                  loading={!instance.gameReady}
+                  className="min-w-[164px]"
+                >
+                  {instance.gameReady ? "Игра запущена" : "Запуск игры…"}
                 </Button>
                 <Button
                   variant="danger"

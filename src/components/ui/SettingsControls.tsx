@@ -1,5 +1,5 @@
 import type { KeyboardEvent } from "react";
-import { Cpu, Gauge, MemoryStick, type LucideIcon } from "lucide-react";
+import { AlertTriangle, Cpu, Gauge, MemoryStick, type LucideIcon } from "lucide-react";
 
 import { cn } from "../../lib/format";
 import type { JvmPreset, MemorySettings } from "../../lib/types";
@@ -9,6 +9,14 @@ import { Slider } from "./Slider";
 export const MIN_MEMORY_MB = 512;
 export const MAX_SLIDER_MEMORY_MB = 32768;
 export const MEMORY_STEP_MB = 256;
+export const RECOMMENDED_MEMORY_MB = 4096;
+export const MEMORY_PRESETS_MB = [4096, 6144, 8192] as const;
+
+export function formatMemoryGb(mb: number): string {
+  const gb = mb / 1024;
+  if (Number.isInteger(gb)) return `${gb} ГБ`;
+  return `${gb.toFixed(1)} ГБ`;
+}
 
 export interface JvmPresetOption {
   value: JvmPreset;
@@ -49,6 +57,7 @@ export interface MemoryFieldProps {
 export function MemoryField({ value, onChange, disabled = false, autoHint, manualHint }: MemoryFieldProps) {
   const sliderMax = Math.max(MAX_SLIDER_MEMORY_MB, value.maxMb);
   const currentMax = Math.max(MIN_MEMORY_MB, value.maxMb);
+  const tooLow = value.mode === "manual" && currentMax < 2048;
 
   return (
     <div className="space-y-3">
@@ -57,7 +66,7 @@ export function MemoryField({ value, onChange, disabled = false, autoHint, manua
         ariaLabel="Режим распределения памяти"
         disabled={disabled}
         options={[
-          { value: "auto", label: "Авто" },
+          { value: "auto", label: "Авто (4 ГБ — рекомендуется)" },
           { value: "manual", label: "Вручную" },
         ]}
         onChange={(mode) =>
@@ -71,18 +80,42 @@ export function MemoryField({ value, onChange, disabled = false, autoHint, manua
 
       {value.mode === "manual" ? (
         <div className="rounded-xl border border-slate-800/80 bg-frost-bg/40 px-4 py-4">
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div className="text-sm font-medium text-frost-text">Максимум (-Xmx)</div>
+              <div className="text-sm font-medium text-frost-text">Объём памяти для игры</div>
               <div className="mt-0.5 text-xs text-frost-muted">
-                Минимум (-Xms): {value.minMb} МиБ
+                Если игра тормозит — попробуйте 6 или 8 ГБ.
               </div>
             </div>
             <div className="shrink-0 font-mono text-sm font-semibold tabular-nums text-sky-300">
-              {currentMax}{" "}
-              <span className="text-xs font-normal text-frost-muted">МиБ</span>
+              {formatMemoryGb(currentMax)}
             </div>
           </div>
+
+          <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label="Быстрый выбор памяти">
+            {MEMORY_PRESETS_MB.map((preset) => {
+              const active = currentMax === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  aria-pressed={active}
+                  disabled={disabled}
+                  onClick={() => onChange({ ...value, maxMb: preset })}
+                  className={cn(
+                    "rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-50",
+                    active
+                      ? "border-sky-400/40 bg-sky-400/10 text-sky-300"
+                      : "border-slate-800/80 bg-frost-bg/50 text-frost-muted hover:border-sky-400/30 hover:text-frost-text",
+                  )}
+                >
+                  {formatMemoryGb(preset)}
+                  {preset === RECOMMENDED_MEMORY_MB ? " (рекомендуется)" : ""}
+                </button>
+              );
+            })}
+          </div>
+
           <Slider
             min={MIN_MEMORY_MB}
             max={sliderMax}
@@ -90,20 +123,25 @@ export function MemoryField({ value, onChange, disabled = false, autoHint, manua
             value={currentMax}
             disabled={disabled}
             onChange={(event) => onChange({ ...value, maxMb: Number(event.target.value) })}
-            className="mt-3"
-            aria-label="Максимальный объём памяти"
+            className="mt-4"
+            aria-label="Объём памяти для игры"
           />
           <div className="mt-2 flex justify-between font-mono text-xs tabular-nums text-frost-muted">
-            <span>{MIN_MEMORY_MB} МиБ</span>
-            <span>{sliderMax} МиБ</span>
+            <span>1 ГБ</span>
+            <span>{formatMemoryGb(sliderMax)}</span>
           </div>
-          {manualHint ? (
+          {tooLow ? (
+            <p className="mt-3 flex items-start gap-2 text-xs leading-relaxed text-frost-warning">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+              <span>Мало памяти — игра может не запуститься или зависнуть. Рекомендуем 4 ГБ.</span>
+            </p>
+          ) : manualHint ? (
             <p className="mt-2 text-xs leading-relaxed text-frost-muted">{manualHint}</p>
           ) : null}
         </div>
       ) : (
         <div className="rounded-xl border border-slate-800/80 bg-frost-bg/40 px-4 py-3 text-xs leading-relaxed text-frost-muted">
-          {autoHint ?? "Объём памяти будет подобран автоматически при запуске."}
+          {autoHint ?? "Frostborn сам выделит память с запасом для системы — обычно 4 ГБ."}
         </div>
       )}
     </div>
@@ -167,9 +205,7 @@ export function JvmPresetField({ value, onChange, disabled = false }: JvmPresetF
                 strokeWidth={1.9}
                 aria-hidden="true"
               />
-              <span className={cn("text-sm font-medium", active ? "text-frost-text" : "text-frost-text")}>
-                {option.label}
-              </span>
+              <span className="text-sm font-medium text-frost-text">{option.label}</span>
             </span>
             <span className="mt-1 block text-xs leading-relaxed text-frost-muted">
               {option.description}

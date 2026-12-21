@@ -86,9 +86,14 @@ impl TaskReporter {
         self.emit(true);
     }
 
+    /// Задаёт размеры новой порции работы и сбрасывает счётчики прогресса:
+    /// иначе счётчики предыдущей порции (библиотеки → ассеты) накапливались бы и
+    /// показывали 100% задолго до конца загрузки.
     pub fn set_totals(&self, items: u64, bytes: u64) {
         self.total.store(items, Ordering::Relaxed);
         self.bytes_total.store(bytes, Ordering::Relaxed);
+        self.current.store(0, Ordering::Relaxed);
+        self.bytes_done.store(0, Ordering::Relaxed);
         self.emit(false);
     }
 
@@ -119,15 +124,19 @@ impl TaskReporter {
         let current = self.current.load(Ordering::Relaxed);
         let bytes_total = self.bytes_total.load(Ordering::Relaxed);
         let bytes_done = self.bytes_done.load(Ordering::Relaxed);
-        let percent = percent_override.or_else(|| {
-            if bytes_total > 0 {
-                Some(((bytes_done as f64 / bytes_total as f64) * 100.0).clamp(0.0, 100.0))
-            } else if total > 0 {
-                Some(((current as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
-            } else {
-                None
-            }
-        });
+        let item_percent = (total > 0)
+            .then(|| ((current as f64 / total as f64) * 100.0).clamp(0.0, 100.0));
+        let byte_percent = (bytes_total > 0)
+            .then(|| ((bytes_done as f64 / bytes_total as f64) * 100.0).clamp(0.0, 100.0));
+        // Для пакетов из нескольких файлов берём минимум: байты могут достичь 100%,
+        // пока мелкие файлы ещё качаются, и наоборот. Для одного файла — только байты.
+        let computed = match (item_percent, byte_percent) {
+            (Some(items), Some(bytes)) if total > 1 => Some(items.min(bytes)),
+            (_, Some(bytes)) => Some(bytes),
+            (Some(items), None) => Some(items),
+            (None, None) => None,
+        };
+        let percent = percent_override.or(computed);
         TaskProgress {
             task_id: self.task_id.clone(),
             kind: self.kind.clone(),
@@ -234,5 +243,60 @@ mod tests {
         assert_eq!(reporter.check_cancelled().is_ok(), true);
         env.state.finish_task("t-progress");
         env.state.cancel_task("t-progress").expect_err("finished");
+    }
+
+    #[test]
+    fn percent_does_not_reach_100_before_all_items_are_done() {
+        let env = TestEnv::new();
+        let token = env
+            .state
+            .register_task("t-percent".to_string(), "test", "Тест")
+            .expect("register");
+        let reporter = TaskReporter::new(
+            env.state.events.clone(),
+            "t-percent".to_string(),
+            "test",
+            "Тест",
+            token,
+        );
+        // Новая порция работы (например, библиотеки → ассеты) начинает счётчики с нуля.
+        reporter.set_totals(10, 1000);
+        for _ in 0..9 {
+            reporter.item_done();
+        }
+        reporter.add_bytes(1000);
+        let progress = reporter.snapshot(None);
+        assert_eq!(progress.current, 9);
+        assert_eq!(progress.bytes_done, Some(1000));
+        let percent = progress.percent.expect("percent");
+        assert!((percent - 90.0).abs() < 0.001, "ожидалось 90%, получено {percent}");
+        reporter.item_done();
+        assert_eq!(reporter.snapshot(None).percent, Some(100.0));
+
+        // Следующая порция сбрасывает накопленные current/bytes_done.
+        reporter.set_totals(5404, 463 * 1024 * 1024);
+        let fresh = reporter.snapshot(None);
+        assert_eq!(fresh.current, 0);
+        assert_eq!(fresh.bytes_done, Some(0));
+        assert_eq!(fresh.percent, Some(0.0));
+
+        // Один файл: прогресс считается по байтам, а не по числу файлов (0/1).
+        let token_single = env
+            .state
+            .register_task("t-percent-single".to_string(), "test", "Тест")
+            .expect("register single");
+        let single_reporter = TaskReporter::new(
+            env.state.events.clone(),
+            "t-percent-single".to_string(),
+            "test",
+            "Тест",
+            token_single,
+        );
+        single_reporter.set_totals(1, 100);
+        single_reporter.add_bytes(40);
+        let single = single_reporter.snapshot(None);
+        assert!((single.percent.expect("single percent") - 40.0).abs() < 0.001);
+        env.state.finish_task("t-percent");
+        env.state.finish_task("t-percent-single");
     }
 }

@@ -11,7 +11,7 @@ import { useResource } from "../../hooks/useResource";
 import { cn } from "../../lib/format";
 import { api, toAppError } from "../../lib/ipc";
 
-const MAJORS = [8, 17, 21] as const;
+const MAJORS = [8, 17, 21, 25] as const;
 
 function sourceLabel(source: string): string {
   if (source === "local") return "Локальная";
@@ -19,7 +19,7 @@ function sourceLabel(source: string): string {
   return "Системная";
 }
 
-/** Секция Java в Общих настройках: поиск установленных JDK/JRE и загрузка Temurin 8/17/21. */
+/** Секция Java в Общих настройках: поиск установленных JDK/JRE и загрузка Temurin 8/17/21/25. */
 export function JavaSettingsCard() {
   const { push } = useToast();
   const { tasks } = useTaskProgress();
@@ -100,7 +100,7 @@ export function JavaSettingsCard() {
       <CardHeader
         icon={Coffee}
         title="Java"
-        description="Установленные Java и загрузка Temurin 8, 17 или 21."
+        description="Установленные Java и загрузка Temurin 8, 17, 21 или 25."
         action={
           <Button
             variant="secondary"
@@ -152,7 +152,7 @@ export function JavaSettingsCard() {
           />
         ) : runtimes.length === 0 ? (
           <div className="rounded-xl border border-slate-800/75 bg-frost-bg/35 px-4 py-4 text-xs leading-relaxed text-frost-muted">
-            Java не найдена. Скачайте Temurin 8, 17 или 21 — она появится в списке и будет
+            Java не найдена. Скачайте Temurin 8, 17, 21 или 25 — она появится в списке и будет
             использоваться автоматически для подходящих версий Minecraft.
           </div>
         ) : (

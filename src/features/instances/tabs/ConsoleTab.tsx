@@ -1,10 +1,15 @@
-import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   ArrowDown,
   Copy,
+  Download,
   Eraser,
+  MemoryStick,
+  Package,
+  RefreshCw,
   Search,
   Terminal,
 } from "lucide-react";
@@ -13,11 +18,13 @@ import { Button } from "../../../components/ui/Button";
 import { Card, CardHeader } from "../../../components/ui/Card";
 import { Badge, EmptyState, StatusPill } from "../../../components/ui/Feedback";
 import { Input } from "../../../components/ui/Form";
+import { TaskProgressView } from "../../../components/ui/TaskProgressView";
 import { useToast } from "../../../components/ui/Toast";
+import { useTaskProgress } from "../../../context/TaskProgressContext";
 import { useResource } from "../../../hooks/useResource";
 import { onGameLog, onGameState } from "../../../lib/events";
 import { cn, crashCategoryLabel, formatDate } from "../../../lib/format";
-import { api } from "../../../lib/ipc";
+import { api, toAppError } from "../../../lib/ipc";
 import type {
   CrashAnalysis,
   InstanceDetail,
@@ -84,8 +91,20 @@ const LogRow = memo(function LogRow({ line }: { line: LogLine }) {
   );
 });
 
+function requiredJavaFromCrash(analysis: CrashAnalysis): number | null {
+  if (analysis.requiredJavaMajor !== null && analysis.requiredJavaMajor !== undefined) {
+    return analysis.requiredJavaMajor;
+  }
+  const match = analysis.summary.match(/Java (\d+)/);
+  return match ? Number(match[1]) : null;
+}
+
+type FixMode = "java" | "memory" | "restart";
+
 export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
   const { push } = useToast();
+  const { tasks } = useTaskProgress();
+  const navigate = useNavigate();
   const resource = useResource(() => api.getConsoleHistory(instance.id), [instance.id]);
   const [lines, setLines] = useState<LogLine[]>([]);
   const [session, setSession] = useState<SessionSummary | null>(null);
@@ -94,6 +113,9 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
   const deferredQuery = useDeferredValue(query);
   const [autoScroll, setAutoScroll] = useState(true);
   const logRef = useRef<HTMLDivElement>(null);
+  const [fixMode, setFixMode] = useState<FixMode | null>(null);
+  const [fixTaskId, setFixTaskId] = useState<string | null>(null);
+  const fixProgress = fixTaskId ? tasks[fixTaskId] : undefined;
 
   useEffect(() => {
     if (!resource.data) return;
@@ -107,6 +129,8 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
   useEffect(() => {
     setLines([]);
     setSession(null);
+    setFixMode(null);
+    setFixTaskId(null);
   }, [instance.id]);
 
   useEffect(() => {
@@ -126,23 +150,25 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
 
     onGameState((event) => {
       if (disposed || event.instanceId !== instance.id) return;
-      if (event.state === "running" || event.state === "starting") {
+      if (event.state === "starting" || event.state === "running") {
         setLines([]);
-        setSession({
+        setSession((previous) => ({
           sessionId: event.sessionId,
           running: true,
-          startedAt: "",
+          ready: event.state === "running",
+          startedAt: previous?.sessionId === event.sessionId ? previous.startedAt : "",
           exitCode: null,
           stoppedByUser: false,
           finishedAt: null,
           crashAnalysis: null,
-        });
+        }));
         resource.reload();
         return;
       }
       setSession((previous) => ({
         sessionId: event.sessionId,
         running: false,
+        ready: false,
         startedAt: previous?.sessionId === event.sessionId ? previous.startedAt : "",
         exitCode: event.exitCode ?? null,
         stoppedByUser: Boolean(event.stoppedByUser),
@@ -209,27 +235,181 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
     setLines([]);
   };
 
-  const running = Boolean(session?.running) || instance.running;
-  const statusPill = running ? (
-    <StatusPill tone="success" pulse>
-      Игра запущена
-    </StatusPill>
-  ) : session?.stoppedByUser ? (
-    <StatusPill tone="neutral">Остановлено пользователем</StatusPill>
-  ) : session && session.exitCode !== null && session.exitCode !== undefined ? (
-    session.exitCode === 0 ? (
-      <StatusPill tone="success">Завершено с кодом 0</StatusPill>
-    ) : (
-      <StatusPill tone="danger">Завершено с кодом {session.exitCode}</StatusPill>
-    )
-  ) : (
-    <StatusPill tone="neutral">Игра не запущена</StatusPill>
-  );
+  const isRunning = Boolean(session?.running) || instance.running;
+  const isReady = session?.running ? session.ready : instance.gameReady;
   const crash: CrashAnalysis | null = session?.crashAnalysis ?? null;
+
+  const handleRestart = async () => {
+    if (fixMode) return;
+    setFixMode("restart");
+    try {
+      await api.launchInstance(instance.id);
+      push({
+        tone: "success",
+        title: "Запускаем игру",
+        description: "Ход запуска и логи появятся здесь.",
+      });
+    } catch (reason) {
+      push({
+        tone: "error",
+        title: "Не удалось запустить игру",
+        description: toAppError(reason).message,
+      });
+    } finally {
+      setFixMode(null);
+    }
+  };
+
+  const handleFixJavaAndRestart = async (major: number) => {
+    if (fixMode) return;
+    const taskId = crypto.randomUUID();
+    setFixMode("java");
+    setFixTaskId(taskId);
+    try {
+      await api.installJavaRuntime(major, taskId);
+      await api.updateInstance(instance.id, {
+        java: { mode: "auto", major: null, executable: null },
+      });
+      await api.launchInstance(instance.id);
+      push({
+        tone: "success",
+        title: `Java ${major} установлена`,
+        description: "Запускаем игру с подходящей Java.",
+      });
+    } catch (reason) {
+      const error = toAppError(reason);
+      if (error.code === "TASK_CANCELLED") {
+        push({ tone: "info", title: "Загрузка Java отменена" });
+      } else {
+        push({
+          tone: "error",
+          title: "Не удалось установить Java",
+          description: error.message,
+        });
+      }
+    } finally {
+      setFixMode(null);
+      setFixTaskId(null);
+    }
+  };
+
+  const handleIncreaseMemoryAndRestart = async () => {
+    if (fixMode) return;
+    setFixMode("memory");
+    try {
+      await api.updateInstance(instance.id, {
+        memory: { mode: "auto", minMb: 512, maxMb: 4096 },
+      });
+      await api.launchInstance(instance.id);
+      push({
+        tone: "success",
+        title: "Память увеличена",
+        description: "Запускаем игру с автоматическим объёмом памяти.",
+      });
+    } catch (reason) {
+      push({
+        tone: "error",
+        title: "Не удалось перезапустить игру",
+        description: toAppError(reason).message,
+      });
+    } finally {
+      setFixMode(null);
+    }
+  };
+
+  const statusPill =
+    isRunning && !isReady ? (
+      <StatusPill tone="accent" pulse>
+        Запуск игры…
+      </StatusPill>
+    ) : isRunning ? (
+      <StatusPill tone="success" pulse>
+        Игра запущена
+      </StatusPill>
+    ) : crash ? (
+      <StatusPill tone="danger">Игра закрылась с ошибкой</StatusPill>
+    ) : session?.stoppedByUser ? (
+      <StatusPill tone="neutral">Остановлено пользователем</StatusPill>
+    ) : session && session.exitCode !== null && session.exitCode !== undefined ? (
+      session.exitCode === 0 ? (
+        <StatusPill tone="success">Игра закрыта</StatusPill>
+      ) : (
+        <StatusPill tone="danger">Игра закрылась с ошибкой</StatusPill>
+      )
+    ) : (
+      <StatusPill tone="neutral">Игра не запущена</StatusPill>
+    );
+
+  const requiredJava = crash ? requiredJavaFromCrash(crash) : null;
+  const isModCrash = crash
+    ? ["MOD_CONFLICT", "MOD_DEPENDENCY"].includes(crash.category)
+    : false;
+
+  const crashActions = crash ? (
+    <div className="flex flex-wrap items-center gap-2">
+      {crash.category === "JAVA_INCOMPATIBLE" && requiredJava !== null ? (
+        <Button
+          variant="primary"
+          icon={Download}
+          loading={fixMode === "java"}
+          disabled={fixMode !== null || isRunning}
+          onClick={() => void handleFixJavaAndRestart(requiredJava)}
+        >
+          Скачать Java {requiredJava} и перезапустить
+        </Button>
+      ) : crash.category === "OUT_OF_MEMORY" ? (
+        <Button
+          variant="primary"
+          icon={MemoryStick}
+          loading={fixMode === "memory"}
+          disabled={fixMode !== null || isRunning}
+          onClick={() => void handleIncreaseMemoryAndRestart()}
+        >
+          Увеличить память и перезапустить
+        </Button>
+      ) : (
+        <Button
+          variant="primary"
+          icon={RefreshCw}
+          loading={fixMode === "restart"}
+          disabled={fixMode !== null || isRunning}
+          onClick={() => void handleRestart()}
+        >
+          Перезапустить игру
+        </Button>
+      )}
+      {isModCrash ? (
+        <Button
+          variant="secondary"
+          icon={Package}
+          disabled={fixMode !== null}
+          onClick={() => navigate(`/instances/${instance.id}?tab=mods`)}
+        >
+          Открыть вкладку «Моды»
+        </Button>
+      ) : null}
+    </div>
+  ) : null;
+
   const truncated = filtered.length > visibleLines.length;
 
   return (
     <div className="space-y-5">
+      {crash ? (
+        <CrashAnalysisCard
+          analysis={crash}
+          actions={crashActions}
+        >
+          {fixProgress && fixMode === "java" ? (
+            <TaskProgressView
+              task={fixProgress}
+              className="mt-4"
+              onCancel={() => fixTaskId && void api.cancelTask(fixTaskId).catch(() => undefined)}
+            />
+          ) : null}
+        </CrashAnalysisCard>
+      ) : null}
+
       <Card className="p-5">
         <CardHeader
           icon={Terminal}
@@ -328,7 +508,7 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
               description={
                 lines.length > 0
                   ? "Измените уровень фильтра или поисковый запрос."
-                  : "Запустите игру — логи появятся здесь. При ошибке ниже появится разбор."
+                  : "Запустите игру — логи появятся здесь. При ошибке выше появится разбор."
               }
               className="border-0 bg-transparent"
             />
@@ -357,21 +537,29 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
           <span>
             {filtered.length > 0
               ? `Показано: ${visibleLines.length} из ${filtered.length}`
-              : running
-                ? "Игра запущена — ожидание вывода"
-                : "Ожидание запуска игры"}
+              : isRunning && !isReady
+                ? "Игра запускается — ожидание вывода"
+                : isRunning
+                  ? "Игра запущена — ожидание вывода"
+                  : "Ожидание запуска игры"}
           </span>
         </div>
       </Card>
-
-      {crash ? <CrashAnalysisCard analysis={crash} /> : null}
     </div>
   );
 }
 
-export function CrashAnalysisCard({ analysis }: { analysis: CrashAnalysis }) {
+export function CrashAnalysisCard({
+  analysis,
+  actions,
+  children,
+}: {
+  analysis: CrashAnalysis;
+  actions?: ReactNode;
+  children?: ReactNode;
+}) {
   return (
-    <Card className="border-frost-danger/25 p-5">
+    <Card className="border-frost-danger/25 p-5" role="region" aria-label="Разбор ошибки запуска">
       <CardHeader
         icon={AlertTriangle}
         iconClassName="border-frost-danger/25 bg-frost-danger/10 text-frost-danger"
@@ -386,6 +574,9 @@ export function CrashAnalysisCard({ analysis }: { analysis: CrashAnalysis }) {
           </div>
         }
       />
+
+      {actions ? <div className="mt-4">{actions}</div> : null}
+      {children}
 
       <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
         <div className="space-y-4">
@@ -415,7 +606,7 @@ export function CrashAnalysisCard({ analysis }: { analysis: CrashAnalysis }) {
 
           <div>
             <h3 className="text-xs font-medium text-frost-muted">
-              Рекомендации
+              Что сделать
             </h3>
             <ul className="mt-2 list-inside list-disc space-y-2 text-sm leading-relaxed text-frost-text">
               {analysis.recommendations.map((item, index) => (
@@ -423,30 +614,31 @@ export function CrashAnalysisCard({ analysis }: { analysis: CrashAnalysis }) {
               ))}
             </ul>
           </div>
+        </div>
 
-          <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-frost-muted">
-            {analysis.reportPath ? (
-              <span className="break-all" title={analysis.reportPath}>
-                crash-report: <span className="font-mono">{analysis.reportPath}</span>
-              </span>
-            ) : null}
-            {analysis.logPath ? (
-              <span className="break-all" title={analysis.logPath}>
-                log: <span className="font-mono">{analysis.logPath}</span>
-              </span>
-            ) : null}
-            <span>Проанализировано: {formatDate(analysis.analyzedAt)}</span>
+        <details className="group self-start rounded-xl border border-slate-800/80 bg-frost-bg/30 px-4 py-3">
+          <summary className="cursor-pointer select-none rounded-md text-xs font-medium text-frost-muted transition-colors hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70">
+            Подробнее для поддержки
+          </summary>
+          <div className="mt-3 space-y-2">
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-frost-muted">
+              {analysis.reportPath ? (
+                <span className="break-all" title={analysis.reportPath}>
+                  crash-report: <span className="font-mono">{analysis.reportPath}</span>
+                </span>
+              ) : null}
+              {analysis.logPath ? (
+                <span className="break-all" title={analysis.logPath}>
+                  log: <span className="font-mono">{analysis.logPath}</span>
+                </span>
+              ) : null}
+              <span>Проанализировано: {formatDate(analysis.analyzedAt)}</span>
+            </div>
+            <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-slate-800/80 bg-frost-bg/60 p-3 font-mono text-xs leading-relaxed text-frost-muted">
+              {analysis.evidence.length > 0 ? analysis.evidence.join("\n") : "Нет доступных фрагментов."}
+            </pre>
           </div>
-        </div>
-
-        <div>
-          <h3 className="text-xs font-medium text-frost-muted">
-            Фрагменты отчёта
-          </h3>
-          <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-slate-800/80 bg-frost-bg/60 p-4 font-mono text-xs leading-relaxed text-frost-muted">
-            {analysis.evidence.length > 0 ? analysis.evidence.join("\n") : "Нет доступных фрагментов."}
-          </pre>
-        </div>
+        </details>
       </div>
     </Card>
   );

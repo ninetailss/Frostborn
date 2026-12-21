@@ -33,10 +33,16 @@ pub fn parse_release_version(input: &str) -> Option<(u32, u32, u32)> {
     Some((parts[0], parts[1], parts[2]))
 }
 
+/// Поддерживаемые major-версии Java, для которых Frostborn умеет скачивать Temurin.
+pub fn is_supported_major(major: u32) -> bool {
+    matches!(major, 8 | 17 | 21 | 25)
+}
+
 /// Требуемая major-версия Java по версии Minecraft:
-/// `<= 1.16.5` → 8, `1.17–1.20.4` → 17, `>= 1.20.5` → 21.
+/// `<= 1.16.5` → 8, `1.17–1.20.4` → 17, `1.20.5–1.21.x` → 21, новые версии `26.x` → 25.
 pub fn required_java_major(minecraft_version: &str) -> u32 {
     match parse_release_version(minecraft_version) {
+        Some((year, _, _)) if year >= 26 => 25,
         Some(version) if version <= (1, 16, 5) => 8,
         Some(version) if version < (1, 20, 5) => 17,
         _ => 21,
@@ -63,8 +69,10 @@ pub fn normalize_supported_major(raw: u32) -> u32 {
         8
     } else if raw <= 17 {
         17
-    } else {
+    } else if raw <= 21 {
         21
+    } else {
+        25
     }
 }
 
@@ -146,10 +154,10 @@ pub async fn ensure_runtime_for_major(
     manual_executable: Option<&str>,
     requested_task_id: Option<String>,
 ) -> Result<JavaRuntime, AppError> {
-    if !matches!(major, 8 | 17 | 21) {
+    if !is_supported_major(major) {
         return Err(AppError::coded(
             "JAVA_UNSUPPORTED",
-            format!("Поддерживаются только Java 8, 17 и 21 (запрошена Java {major})."),
+            format!("Поддерживаются только Java 8, 17, 21 и 25 (запрошена Java {major})."),
         ));
     }
     if let Some(found) = find_runtime_for_major(state, major, manual_executable).await? {
@@ -202,6 +210,10 @@ mod tests {
         assert_eq!(required_java_major("1.20.5"), 21);
         assert_eq!(required_java_major("1.21.1"), 21);
         assert_eq!(required_java_major("24w14a"), 21);
+        assert_eq!(required_java_major("26.1"), 25);
+        assert_eq!(required_java_major("26.4.1"), 25);
+        assert!(is_supported_major(25));
+        assert!(!is_supported_major(26));
     }
 
     #[test]
@@ -224,5 +236,7 @@ mod tests {
         assert_eq!(normalize_supported_major(11), 17);
         assert_eq!(normalize_supported_major(16), 17);
         assert_eq!(normalize_supported_major(21), 21);
+        assert_eq!(normalize_supported_major(25), 25);
+        assert_eq!(normalize_supported_major(24), 25);
     }
 }

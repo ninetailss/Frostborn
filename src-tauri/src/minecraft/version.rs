@@ -412,14 +412,15 @@ pub struct ResolvedVersion {
 }
 
 /// Загружает разрешённый профиль запуска: Vanilla version JSON или слитый JSON загрузчика.
+/// Профили версий и загрузчиков хранятся в общем кэше `shared/minecraft/versions`.
 pub async fn resolve_for_instance(
     state: &AppState,
     instance: &Instance,
 ) -> Result<ResolvedVersion, AppError> {
-    let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
+    let shared_dir = state.paths.shared_minecraft_dir();
     match instance.loader.kind {
         LoaderKind::Vanilla => {
-            let json = ensure_vanilla_json_in(state, &game_dir, &instance.minecraft_version).await?;
+            let json = ensure_vanilla_json_in(state, &shared_dir, &instance.minecraft_version).await?;
             Ok(ResolvedVersion {
                 json,
                 resolved_id: instance.minecraft_version.clone(),
@@ -432,7 +433,7 @@ pub async fn resolve_for_instance(
                     "Загрузчик для этой сборки ещё не установлен. Запустите игру или установите загрузчик.",
                 )
             })?;
-            let path = version_json_path(&game_dir, &resolved_id);
+            let path = version_json_path(&shared_dir, &resolved_id);
             let json = read_version_json(&path).map_err(|err| {
                 AppError::coded_details(
                     "LOADER_NOT_FOUND",

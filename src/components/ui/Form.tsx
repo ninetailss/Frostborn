@@ -184,13 +184,23 @@ export function Switch({ checked, onChange, label, description, disabled = false
         aria-hidden="true"
         className={cn(
           "relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150",
-          checked ? "border-sky-400/50 bg-frost-accent" : "border-slate-700 bg-slate-800",
+          disabled
+            ? "border-slate-700/80 bg-slate-800/80"
+            : checked
+              ? "border-sky-400/50 bg-frost-accent"
+              : "border-slate-700 bg-slate-800",
         )}
       >
         <span
           className={cn(
             "inline-block h-4 w-4 rounded-full shadow-sm transition-transform duration-150",
-            checked ? "translate-x-[18px] bg-frost-bg" : "translate-x-[3px] bg-slate-300",
+            disabled
+              ? checked
+                ? "translate-x-[18px] bg-slate-500"
+                : "translate-x-[3px] bg-slate-600"
+              : checked
+                ? "translate-x-[18px] bg-frost-bg"
+                : "translate-x-[3px] bg-slate-300",
           )}
         />
       </span>

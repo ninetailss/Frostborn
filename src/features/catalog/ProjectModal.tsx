@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Download,
   Layers,
   Loader2,
@@ -45,17 +46,27 @@ function stripMarkup(raw: string): string {
     .replace(/<[^>]+>/g, "")
     .replace(/^#{1,6}\s*/gm, "")
     .replace(/^>\s?/gm, "")
+    .replace(/^[-*]\s+/gm, "• ")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
     .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    // Эмодзи и декоративные символы в описании — лишний шум для интерфейса.
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, "")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]{2,}/g, " ")
     .trim();
+}
+
+function shortText(raw: string, limit: number): string {
+  if (raw.length <= limit) return raw;
+  return `${raw.slice(0, limit).trimEnd()}…`;
 }
 
 function versionChannelLabel(kind: string): string {
@@ -162,6 +173,12 @@ export function ProjectModal({
     const raw = details?.body || project?.summary.description || "";
     return stripMarkup(raw);
   }, [details?.body, project?.summary.description, isModpack]);
+  const headerDescription = useMemo(() => {
+    const raw = project?.summary.description || summary?.description || "";
+    const cleaned = stripMarkup(raw);
+    if (isModpack) return shortText(cleaned || "Модпак из каталога.", 160);
+    return shortText(cleaned || "Описание проекта.", 160);
+  }, [project?.summary.description, summary?.description, isModpack]);
 
   const handleInstall = async () => {
     if (!project || !selectedVersion || installing) return;
@@ -265,7 +282,7 @@ export function ProjectModal({
       open={Boolean(project)}
       onClose={handleClose}
       title={title}
-      description={summary?.description || (isModpack ? "Модпак из каталога." : "Описание проекта.")}
+      description={headerDescription}
       size="lg"
       closeOnOverlay={!installing}
       hideCloseButton={installing}
@@ -341,9 +358,19 @@ export function ProjectModal({
               </Button>
             </div>
           ) : descriptionText ? (
-            <div className="max-h-36 overflow-y-auto whitespace-pre-line rounded-xl border border-slate-800/80 bg-frost-bg/30 px-4 py-3 text-sm leading-relaxed text-frost-muted">
-              {descriptionText}
-            </div>
+            <details className="group rounded-xl border border-slate-800/80 bg-frost-bg/30">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-4 py-3 text-sm font-medium text-frost-muted transition-colors hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 [&::-webkit-details-marker]:hidden">
+                <span>Полное описание</span>
+                <ChevronDown
+                  className="h-4 w-4 shrink-0 transition-transform duration-150 group-open:rotate-180"
+                  strokeWidth={1.9}
+                  aria-hidden="true"
+                />
+              </summary>
+              <div className="max-h-72 overflow-y-auto whitespace-pre-line border-t border-slate-800/60 px-4 py-3 text-sm leading-relaxed text-frost-muted">
+                {descriptionText}
+              </div>
+            </details>
           ) : null
         ) : null}
 

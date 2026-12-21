@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -34,6 +35,8 @@ use crate::state::AppState;
 pub struct SessionSummaryDto {
     pub session_id: String,
     pub running: bool,
+    /// Игровое окно инициализировано (или игра работает достаточно долго без стартового краша).
+    pub ready: bool,
     pub started_at: String,
     pub exit_code: Option<i32>,
     pub stopped_by_user: bool,
@@ -60,6 +63,7 @@ pub struct GameSession {
     pub session_id: String,
     pub instance_id: uuid::Uuid,
     pub running: bool,
+    pub ready: bool,
     pub started_at: String,
     pub exit_code: Option<i32>,
     pub stopped_by_user: bool,
@@ -108,6 +112,31 @@ impl SessionHub {
         self.active_instance().as_ref() == Some(instance_id)
     }
 
+    pub fn is_ready(&self, instance_id: &uuid::Uuid) -> bool {
+        let guard = self.lock();
+        guard
+            .as_ref()
+            .filter(|session| session.running && session.instance_id == *instance_id)
+            .map(|session| session.ready)
+            .unwrap_or(false)
+    }
+
+    /// Помечает сессию готовой (окно игры инициализировано). Возвращает true при первом переходе.
+    pub fn mark_ready(&self, session_id: &str) -> bool {
+        let mut guard = self.lock();
+        let Some(session) = guard
+            .as_mut()
+            .filter(|session| session.running && session.session_id == session_id)
+        else {
+            return false;
+        };
+        if session.ready {
+            return false;
+        }
+        session.ready = true;
+        true
+    }
+
     pub fn start(&self, session: GameSession) -> Result<(), AppError> {
         let mut guard = self.lock();
         if guard.as_ref().is_some_and(|current| current.running) {
@@ -154,6 +183,7 @@ impl SessionHub {
             .as_mut()
             .filter(|session| session.session_id == session_id)?;
         session.running = false;
+        session.ready = false;
         session.exit_code = exit_code;
         session.stopped_by_user = stopped_by_user;
         session.finished_at = Some(finished_at);
@@ -180,6 +210,7 @@ impl SessionHub {
             session: Some(SessionSummaryDto {
                 session_id: session.session_id.clone(),
                 running: session.running,
+                ready: session.ready,
                 started_at: session.started_at.clone(),
                 exit_code: session.exit_code,
                 stopped_by_user: session.stopped_by_user,
@@ -333,6 +364,57 @@ async fn update_instance_after_game(
         .map_err(|err| AppError::storage_io("Не удалось сохранить статистику игры.", Some(err.to_string())))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GameLineSignal {
+    None,
+    WindowStarted,
+    StartupCrash,
+}
+
+/// Классифицирует строку лога игры: признаки инициализации окна и фатальные стартовые ошибки.
+fn classify_game_line(line: &str) -> GameLineSignal {
+    let lower = line.to_ascii_lowercase();
+    // Признаки того, что клиент дошёл до создания окна/рендера.
+    if line.contains("Backend library: LWJGL")
+        || line.contains("GL info:")
+        || line.contains("Created: ")
+        || line.contains("OpenAL initialized")
+        || line.contains("Sound engine started")
+        || line.contains("Started render thread")
+        || line.contains("Reloading ResourceManager")
+    {
+        return GameLineSignal::WindowStarted;
+    }
+    let fatal = lower.contains("unsupportedclassversionerror")
+        || lower.contains("unsupportedclassversion")
+        || lower.contains("mixininitialisationerror")
+        || lower.contains("mixinapplyerror")
+        || lower.contains("mixintransformererror")
+        || lower.contains("mixin apply failed")
+        || (lower.contains("mixin") && (lower.contains("error") || lower.contains("failed") || lower.contains("exception")))
+        || lower.contains("incompatible mods found")
+        || lower.contains("mod loading has failed")
+        || lower.contains("mod resolution failed")
+        || lower.contains("missing or unsupported mandatory dependencies")
+        || lower.contains("unmet dependency")
+        || lower.contains("incompatible mod set")
+        || lower.contains("failed to load mod")
+        || lower.contains("duplicate mods")
+        || lower.contains("a fatal error has been detected by the java runtime")
+        || lower.contains("exception_access_violation")
+        || lower.contains("could not create the java virtual machine")
+        || lower.contains("could not find or load main class")
+        || lower.contains("error: linkageerror occurred")
+        || lower.contains("java.lang.outofmemoryerror")
+        || lower.contains("compatibility level java_")
+        || lower.contains("level is not supported by the active jre");
+    if fatal {
+        GameLineSignal::StartupCrash
+    } else {
+        GameLineSignal::None
+    }
+}
+
 struct WaiterResources {
     hub: Arc<SessionHub>,
     events: Arc<dyn EventSink>,
@@ -346,11 +428,31 @@ struct WaiterResources {
     child: Arc<tokio::sync::Mutex<Option<Child>>>,
     buffer: Arc<Mutex<ConsoleBuffer>>,
     log_task: tokio::task::JoinHandle<()>,
+    window_started: Arc<AtomicBool>,
+    startup_crash: Arc<AtomicBool>,
 }
 
 async fn wait_for_game_exit(res: WaiterResources) {
+    let mut crash_detected_at: Option<tokio::time::Instant> = None;
     let status = loop {
         tokio::time::sleep(Duration::from_millis(120)).await;
+        // Стартовый краш (например, Fabric Loader с окном ошибки): даём логам дописаться
+        // и завершаем зависший процесс, чтобы не показывать «Игра запущена».
+        if res.startup_crash.load(Ordering::Relaxed)
+            && !res.window_started.load(Ordering::Relaxed)
+        {
+            let detected = *crash_detected_at.get_or_insert_with(tokio::time::Instant::now);
+            if detected.elapsed() >= Duration::from_millis(2500) {
+                let mut guard = res.child.lock().await;
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.kill().await;
+                    let status = child.wait().await.ok();
+                    *guard = None;
+                    break status;
+                }
+                break None;
+            }
+        }
         let mut guard = res.child.lock().await;
         if let Some(child) = guard.as_mut() {
             match child.try_wait() {
@@ -373,6 +475,7 @@ async fn wait_for_game_exit(res: WaiterResources) {
 
     let exit_code = status.and_then(|status| status.code());
     let stopped_by_user = res.hub.is_stopped(&res.session_id);
+    let window_started = res.window_started.load(Ordering::Relaxed);
     let stderr_tail: Vec<String> = {
         let lines = res
             .buffer
@@ -445,7 +548,12 @@ async fn wait_for_game_exit(res: WaiterResources) {
         exit_code,
         &finished_at,
         stopped_by_user,
-        elapsed_seconds,
+        // Время в игре не начисляем, если окно так и не стартовало или игра упала на старте.
+        if window_started && !(analysis.is_some() && elapsed_seconds < 60) {
+            elapsed_seconds
+        } else {
+            0
+        },
         analysis.as_ref().map(|analysis| analysis.category.clone()),
     )
     .await;
@@ -509,10 +617,12 @@ async fn launch_prepare(
     reporter.set_stage("preparing", Some("Проверка файлов Minecraft…"));
     ensure_files(state, &instance, &reporter).await?;
 
+    reporter.set_stage("preparing", Some("Подготовка аргументов запуска…"));
     let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
+    let shared_dir = state.paths.shared_minecraft_dir();
     let files_ctx = RuleContext::current(BTreeMap::new());
-    let file_plan = plan_files(&resolved.json, &game_dir, &files_ctx)?;
-    let classpath = classpath_for_plan(&file_plan, &game_dir);
+    let file_plan = plan_files(&resolved.json, &shared_dir, &files_ctx)?;
+    let classpath = classpath_for_plan(&file_plan, &shared_dir);
     let (min_memory_mb, max_memory_mb) = effective_memory(&instance.memory, total_ram_mb());
     let assets_index_name = resolved
         .json
@@ -528,7 +638,8 @@ async fn launch_prepare(
         .unwrap_or_default();
     let arg_ctx = LaunchArgContext {
         game_dir: game_dir.clone(),
-        assets_root: game_dir.join("assets"),
+        assets_root: shared_dir.join("assets"),
+        libraries_dir: shared_dir.join("libraries"),
         natives_dir: game_dir.join("natives"),
         launcher_name: "Frostborn".to_string(),
         launcher_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -610,6 +721,8 @@ async fn launch_prepare(
     let started_system = SystemTime::now();
     let buffer = Arc::new(Mutex::new(ConsoleBuffer::new(CONSOLE_BUFFER_CAPACITY)));
     let child_arc = Arc::new(tokio::sync::Mutex::new(Some(child)));
+    let window_started = Arc::new(AtomicBool::new(false));
+    let startup_crash = Arc::new(AtomicBool::new(false));
 
     let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<LogLine>();
     let stdout_handle = tokio::spawn(read_stream("stdout", stdout, buffer.clone(), log_tx.clone()));
@@ -618,15 +731,45 @@ async fn launch_prepare(
     let batch_events = state.events.clone();
     let batch_instance = instance.id.to_string();
     let batch_session = session_id.clone();
+    let batch_hub = state.session_hub.clone();
+    let batch_window_started = window_started.clone();
+    let batch_startup_crash = startup_crash.clone();
     let batch_task = tokio::spawn(async move {
         let mut batch: Vec<LogLine> = Vec::new();
         let mut interval = tokio::time::interval(Duration::from_millis(50));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let batch_started = tokio::time::Instant::now();
+        let mut fallback_ready = false;
         loop {
             tokio::select! {
                 message = log_rx.recv() => {
                     match message {
                         Some(line) => {
+                            if !batch_window_started.load(Ordering::Relaxed)
+                                && !batch_startup_crash.load(Ordering::Relaxed)
+                            {
+                                match classify_game_line(&line.line) {
+                                    GameLineSignal::WindowStarted => {
+                                        if !batch_window_started.swap(true, Ordering::Relaxed) {
+                                            batch_hub.mark_ready(&batch_session);
+                                            emit_game_state(
+                                                &batch_events,
+                                                &batch_instance,
+                                                &batch_session,
+                                                "running",
+                                                None,
+                                                Some(false),
+                                                None,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                    GameLineSignal::StartupCrash => {
+                                        batch_startup_crash.store(true, Ordering::Relaxed);
+                                    }
+                                    GameLineSignal::None => {}
+                                }
+                            }
                             batch.push(line);
                             if batch.len() >= 100 {
                                 flush_log_batch(&batch_events, &batch_instance, &batch_session, &mut batch);
@@ -640,6 +783,27 @@ async fn launch_prepare(
                 }
                 _ = interval.tick() => {
                     flush_log_batch(&batch_events, &batch_instance, &batch_session, &mut batch);
+                    // Неизвестный формат логов: считаем игру запущенной, если 20 секунд нет краша.
+                    if !fallback_ready
+                        && !batch_window_started.load(Ordering::Relaxed)
+                        && !batch_startup_crash.load(Ordering::Relaxed)
+                        && batch_started.elapsed() >= Duration::from_secs(20)
+                    {
+                        fallback_ready = true;
+                        if !batch_window_started.swap(true, Ordering::Relaxed) {
+                            batch_hub.mark_ready(&batch_session);
+                            emit_game_state(
+                                &batch_events,
+                                &batch_instance,
+                                &batch_session,
+                                "running",
+                                None,
+                                Some(false),
+                                None,
+                                None,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -653,6 +817,7 @@ async fn launch_prepare(
         session_id: session_id.clone(),
         instance_id: instance_uuid,
         running: true,
+        ready: false,
         started_at: started_at.clone(),
         exit_code: None,
         stopped_by_user: false,
@@ -675,7 +840,7 @@ async fn launch_prepare(
         &state.events,
         &instance.id.to_string(),
         &session_id,
-        "running",
+        "starting",
         None,
         Some(false),
         None,
@@ -694,6 +859,8 @@ async fn launch_prepare(
         child: child_arc,
         buffer,
         log_task,
+        window_started,
+        startup_crash,
     };
     tokio::spawn(wait_for_game_exit(waiter));
 
@@ -773,6 +940,7 @@ mod tests {
             session_id: session_id.clone(),
             instance_id,
             running: true,
+            ready: false,
             started_at: now_rfc3339(),
             exit_code: None,
             stopped_by_user: false,
@@ -786,9 +954,13 @@ mod tests {
         .expect("start");
         assert_eq!(hub.active_instance(), Some(instance_id));
         assert!(hub.is_running(&instance_id));
+        assert!(!hub.is_ready(&instance_id));
+        assert!(hub.mark_ready(&session_id));
+        assert!(!hub.mark_ready(&session_id));
+        assert!(hub.is_ready(&instance_id));
         let history = hub.history_for(&instance_id);
         assert_eq!(history.lines.len(), 1);
-        assert!(history.session.as_ref().is_some_and(|session| session.running));
+        assert!(history.session.as_ref().is_some_and(|session| session.running && session.ready));
         let stopped = hub
             .finish(&session_id, Some(0), false, None, now_rfc3339())
             .map(|(instance_id, _guard)| instance_id);
@@ -802,6 +974,7 @@ mod tests {
             session_id: "s-2".to_string(),
             instance_id,
             running: true,
+            ready: false,
             started_at: now_rfc3339(),
             exit_code: None,
             stopped_by_user: false,
@@ -813,5 +986,25 @@ mod tests {
             crash_analysis: None,
         })
         .expect("second start");
+    }
+
+    #[test]
+    fn classifies_window_start_and_startup_crash_lines() {
+        assert_eq!(
+            classify_game_line("[Render thread/INFO]: Backend library: LWJGL version 3.3.3"),
+            GameLineSignal::WindowStarted
+        );
+        assert_eq!(
+            classify_game_line("[main/ERROR]: MixinInitialisationError: The requested compatibility level JAVA_25 could not be set"),
+            GameLineSignal::StartupCrash
+        );
+        assert_eq!(
+            classify_game_line("java.lang.UnsupportedClassVersionError: class file version 69.0"),
+            GameLineSignal::StartupCrash
+        );
+        assert_eq!(
+            classify_game_line("[Render thread/INFO]: Loaded 7 recipes"),
+            GameLineSignal::None
+        );
     }
 }

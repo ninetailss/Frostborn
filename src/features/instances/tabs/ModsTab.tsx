@@ -118,6 +118,7 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
       if (!query) return true;
       return [
         file.fileName,
+        file.displayName ?? "",
         file.projectId ?? "",
         file.versionNumber ?? "",
         file.source ?? "",
@@ -482,6 +483,8 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                   filtered.map((file) => {
                     const rowKey = `${file.relativeDir}:${file.fileName}`;
                     const rowBusy = busyKey === rowKey;
+                    const displayName = file.displayName?.trim() || null;
+                    const title = displayName ?? file.fileName;
                     return (
                       <tr key={rowKey} className="transition-colors hover:bg-sky-400/[0.04]">
                         <td className="px-4 py-3">
@@ -496,19 +499,28 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                             <div className="min-w-0">
                               <div
                                 className={cn(
-                                  "max-w-[300px] truncate font-mono text-xs",
+                                  "max-w-[300px] truncate text-sm font-medium",
                                   file.enabled ? "text-frost-text" : "text-frost-muted",
                                 )}
-                                title={file.fileName}
+                                title={title}
                               >
-                                {file.fileName}
+                                {title}
                               </div>
-                              {file.isDirectory ? (
-                                <div className="text-xs text-frost-muted">Папка</div>
-                              ) : file.projectId ? (
-                                <div className="text-xs text-frost-muted">Из каталога</div>
+                              {displayName ? (
+                                <div
+                                  className="max-w-[300px] truncate font-mono text-[11px] leading-4 text-frost-muted"
+                                  title={file.fileName}
+                                >
+                                  {file.fileName}
+                                </div>
                               ) : (
-                                <div className="text-xs text-frost-muted">Установлен вручную</div>
+                                <div className="text-xs text-frost-muted">
+                                  {file.isDirectory
+                                    ? "Папка"
+                                    : file.projectId
+                                      ? "Из каталога"
+                                      : "Установлен вручную"}
+                                </div>
                               )}
                             </div>
                           </div>

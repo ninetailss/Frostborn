@@ -395,7 +395,7 @@ export function AccountsPage() {
               compact
               icon={UserRound}
               title="Аккаунтов пока нет"
-              description="Войдите через Microsoft или Ely.by либо добавьте локальный оффлайн-аккаунт, чтобы подготовить сборку к запуску."
+              description="Добавьте локальный оффлайн-профиль с ником — это два клика. Вход через Microsoft и Ely.by появится, когда будет подключён."
             />
           )}
 
@@ -408,7 +408,7 @@ export function AccountsPage() {
                 Добавить аккаунт
               </h2>
               <p className="mt-1 text-sm leading-relaxed text-frost-muted">
-                Войдите в аккаунт Microsoft или Ely.by либо создайте локальный профиль.
+                Создайте локальный профиль с ником или войдите через подключённый сервис.
               </p>
             </div>
 
@@ -419,41 +419,49 @@ export function AccountsPage() {
                 description={
                   configUnknown
                     ? configChecking
-                      ? "Проверяем настройки входа…"
-                      : "Не удалось загрузить настройки входа."
+                      ? "Проверяем доступность входа…"
+                      : "Не удалось проверить доступность входа. Попробуйте ещё раз."
                     : microsoftNeedsSetup
-                      ? "Вход не настроен: укажите Microsoft client ID в Общих настройках."
+                      ? "Вход через Microsoft пока недоступен в этой сборке. Играйте через оффлайн-профиль — он работает сразу."
                       : "Вход через аккаунт Microsoft. Работает на официальных серверах Minecraft."
                 }
                 badge={
                   configUnknown ? (
-                    <Badge tone="neutral">{configChecking ? "Проверка…" : "Настройки не загружены"}</Badge>
+                    <Badge tone="neutral">{configChecking ? "Проверка…" : "Нет данных"}</Badge>
                   ) : microsoftNeedsSetup ? (
-                    <Badge tone="warning">Не настроено</Badge>
+                    <Badge tone="neutral">Пока недоступно</Badge>
                   ) : (
-                    <Badge tone="neutral">Готово к входу</Badge>
+                    <Badge tone="success">Готово к входу</Badge>
                   )
                 }
                 buttonLabel={
-                  configUnknown || microsoftNeedsSetup ? "Настроить" : "Войти"
+                  configUnknown ? "Повторить" : microsoftNeedsSetup ? "Как включить" : "Войти"
                 }
-                buttonIcon={configUnknown || microsoftNeedsSetup ? Settings2 : undefined}
+                buttonIcon={
+                  configUnknown ? RefreshCw : microsoftNeedsSetup ? Settings2 : undefined
+                }
                 buttonAriaLabel={
-                  configUnknown || microsoftNeedsSetup
-                    ? "Открыть настройки входа Microsoft"
-                    : "Войти через Microsoft"
+                  configUnknown
+                    ? "Повторить проверку доступности входа Microsoft"
+                    : microsoftNeedsSetup
+                      ? "Как включить вход через Microsoft"
+                      : "Войти через Microsoft"
                 }
                 loading={providerBusy === "microsoft"}
                 disabled={providerBusy !== null || configChecking}
                 buttonTitle={
-                  configUnknown || microsoftNeedsSetup
-                    ? "Указать Microsoft client ID в Общих настройках"
-                    : "Войти через Microsoft"
+                  configUnknown
+                    ? "Повторить проверку"
+                    : microsoftNeedsSetup
+                      ? "Настройка входа для разработчиков"
+                      : "Войти через Microsoft"
                 }
                 onClick={
-                  configUnknown || microsoftNeedsSetup
-                    ? () => navigate("/settings")
-                    : () => void startMicrosoftLogin()
+                  configUnknown
+                    ? configResource.reload
+                    : microsoftNeedsSetup
+                      ? () => navigate("/settings?dev=1")
+                      : () => void startMicrosoftLogin()
                 }
               />
               <ProviderCard
@@ -462,39 +470,47 @@ export function AccountsPage() {
                 description={
                   configUnknown
                     ? configChecking
-                      ? "Проверяем настройки входа…"
-                      : "Не удалось загрузить настройки входа."
+                      ? "Проверяем доступность входа…"
+                      : "Не удалось проверить доступность входа. Попробуйте ещё раз."
                     : elybyNeedsSetup
-                      ? "Вход не настроен: укажите Client ID и Secret приложения Ely.by в Общих настройках."
+                      ? "Вход через Ely.by пока недоступен в этой сборке. Используйте оффлайн-профиль."
                       : "Вход через аккаунт Ely.by в браузере."
                 }
                 badge={
                   configUnknown ? (
-                    <Badge tone="neutral">{configChecking ? "Проверка…" : "Настройки не загружены"}</Badge>
+                    <Badge tone="neutral">{configChecking ? "Проверка…" : "Нет данных"}</Badge>
                   ) : elybyNeedsSetup ? (
-                    <Badge tone="warning">Не настроено</Badge>
+                    <Badge tone="neutral">Пока недоступно</Badge>
                   ) : (
-                    <Badge tone="neutral">Готово к входу</Badge>
+                    <Badge tone="success">Готово к входу</Badge>
                   )
                 }
-                buttonLabel={configUnknown || elybyNeedsSetup ? "Настроить" : "Войти"}
-                buttonIcon={configUnknown || elybyNeedsSetup ? Settings2 : undefined}
+                buttonLabel={
+                  configUnknown ? "Повторить" : elybyNeedsSetup ? "Как включить" : "Войти"
+                }
+                buttonIcon={configUnknown ? RefreshCw : elybyNeedsSetup ? Settings2 : undefined}
                 buttonAriaLabel={
-                  configUnknown || elybyNeedsSetup
-                    ? "Открыть настройки входа Ely.by"
-                    : "Войти через Ely.by"
+                  configUnknown
+                    ? "Повторить проверку доступности входа Ely.by"
+                    : elybyNeedsSetup
+                      ? "Как включить вход через Ely.by"
+                      : "Войти через Ely.by"
                 }
                 loading={providerBusy === "elyby"}
                 disabled={providerBusy !== null || configChecking}
                 buttonTitle={
-                  configUnknown || elybyNeedsSetup
-                    ? "Указать Client ID и Secret Ely.by в Общих настройках"
-                    : "Войти через Ely.by"
+                  configUnknown
+                    ? "Повторить проверку"
+                    : elybyNeedsSetup
+                      ? "Настройка входа для разработчиков"
+                      : "Войти через Ely.by"
                 }
                 onClick={
-                  configUnknown || elybyNeedsSetup
-                    ? () => navigate("/settings")
-                    : () => void startElybyLogin()
+                  configUnknown
+                    ? configResource.reload
+                    : elybyNeedsSetup
+                      ? () => navigate("/settings?dev=1")
+                      : () => void startElybyLogin()
                 }
               />
               <ProviderCard

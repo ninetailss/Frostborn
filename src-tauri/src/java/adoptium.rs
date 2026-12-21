@@ -335,10 +335,10 @@ pub async fn install_temurin(
     major: u32,
     requested_task_id: Option<String>,
 ) -> Result<JavaRuntime, AppError> {
-    if !matches!(major, 8 | 17 | 21) {
+    if !super::is_supported_major(major) {
         return Err(AppError::coded(
             "JAVA_UNSUPPORTED",
-            format!("Поддерживаются только Java 8, 17 и 21 (запрошена Java {major})."),
+            format!("Поддерживаются только Java 8, 17, 21 и 25 (запрошена Java {major})."),
         ));
     }
     let label = format!("Temurin {major}");

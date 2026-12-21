@@ -31,6 +31,9 @@ pub struct CrashAnalysis {
     pub log_path: Option<String>,
     pub exit_code: Option<i32>,
     pub analyzed_at: String,
+    /// Требуемая major-версия Java для категории `JAVA_INCOMPATIBLE`.
+    #[serde(default)]
+    pub required_java_major: Option<u32>,
 }
 
 fn read_limited(path: &Path, max_bytes: u64) -> Option<String> {
@@ -273,6 +276,19 @@ fn class_version_required_java(text: &str) -> Option<u32> {
     }
 }
 
+/// Fabric/Quilt пишут `compatibility level JAVA_25` — извлекаем требуемую major-версию.
+fn java_level_required_java(text: &str) -> Option<u32> {
+    let regex = Regex::new(r"(?i)\bJAVA_(\d{2})\b").ok()?;
+    for captures in regex.captures_iter(text) {
+        if let Some(parsed) = captures.get(1).and_then(|value| value.as_str().parse::<u32>().ok()) {
+            if (8..=99).contains(&parsed) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
 pub fn analyze_crash(
     mc_version: &str,
     game_dir: &Path,
@@ -331,6 +347,7 @@ pub fn analyze_crash(
             log_path: log_string,
             exit_code,
             analyzed_at,
+            required_java_major: None,
         };
     }
 
@@ -343,32 +360,39 @@ pub fn analyze_crash(
         "java is required",
         "requires java",
         "unsupportedclassversion",
+        "compatibility level java_",
+        "level is not supported by the active jre",
     ];
     if java_signals.iter().any(|signal| full_lower.contains(signal)) {
-        let detected = class_version_required_java(&combined);
+        let detected = class_version_required_java(&combined)
+            .or_else(|| java_level_required_java(&combined));
         let need = detected.unwrap_or_else(|| required_java_major(mc_version));
         let summary = if detected.is_some() {
-            format!("Игра или мод запущены на слишком старой Java: требуется Java {need}.")
+            format!("Игра запущена на слишком старой Java: для неё нужна Java {need}.")
         } else {
             format!(
-                "Похоже, выбрана неподходящая версия Java. Для Minecraft {mc_version} требуется Java {need}."
+                "Похоже, выбрана неподходящая версия Java. Для Minecraft {mc_version} нужна Java {need}."
             )
         };
         return CrashAnalysis {
             category: "JAVA_INCOMPATIBLE".to_string(),
-            title: "Несовместимая версия Java".to_string(),
+            title: "Нужна другая версия Java".to_string(),
             summary,
             culprit_mods: Vec::new(),
             recommendations: vec![
-                format!("В «Настройках запуска» включите режим «Авто» или выберите Java {need}."),
-                "При ручном выборе Java убедитесь, что её major-версия совпадает с требуемой.".to_string(),
-                "Скачайте Eclipse Temurin нужной версии в «Общих настройках → Java».".to_string(),
+                format!(
+                    "Нажмите «Скачать Java {need} и перезапустить» — Frostborn установит её сам."
+                ),
+                "Если Java выбрана вручную, переключите её на режим «Авто» в настройках запуска."
+                    .to_string(),
+                format!("Для Minecraft {mc_version} нужна Java {need}."),
             ],
             evidence,
             report_path: report_string,
             log_path: log_string,
             exit_code,
             analyzed_at,
+            required_java_major: Some(need),
         };
     }
 
@@ -449,6 +473,7 @@ pub fn analyze_crash(
             log_path: log_string,
             exit_code,
             analyzed_at,
+            required_java_major: None,
         };
     }
     if conflict_signal || !culprits.is_empty() {
@@ -473,6 +498,7 @@ pub fn analyze_crash(
             log_path: log_string,
             exit_code,
             analyzed_at,
+            required_java_major: None,
         };
     }
 
@@ -496,6 +522,7 @@ pub fn analyze_crash(
         log_path: log_string,
         exit_code,
         analyzed_at,
+        required_java_major: None,
     }
 }
 
@@ -550,6 +577,37 @@ mod tests {
         );
         assert_eq!(analysis.category, "JAVA_INCOMPATIBLE");
         assert!(analysis.summary.contains("Java 21"));
+        assert_eq!(analysis.required_java_major, Some(21));
+        let _ = fs::remove_dir_all(game);
+    }
+
+    #[test]
+    fn detects_java_25_requirement_for_minecraft_26_and_fabric_mixin() {
+        let game = temp_game();
+        let analysis = analyze_crash(
+            "26.4.1",
+            &game,
+            Some(1),
+            &["[main/ERROR]: MixinInitialisationError: The requested compatibility level JAVA_25 could not be set. Level is not supported by the active JRE or ASM version (Java 21.0)".to_string()],
+        );
+        assert_eq!(analysis.category, "JAVA_INCOMPATIBLE");
+        assert_eq!(analysis.required_java_major, Some(25));
+        assert!(analysis.summary.contains("Java 25"));
+        assert!(analysis.recommendations.iter().any(|item| item.contains("Скачать Java 25")));
+        let _ = fs::remove_dir_all(game);
+    }
+
+    #[test]
+    fn fallback_java_requirement_uses_minecraft_version() {
+        let game = temp_game();
+        let analysis = analyze_crash(
+            "26.4.1",
+            &game,
+            Some(1),
+            &["java.lang.UnsupportedClassVersionError: class file version 69.0".to_string()],
+        );
+        assert_eq!(analysis.category, "JAVA_INCOMPATIBLE");
+        assert_eq!(analysis.required_java_major, Some(25));
         let _ = fs::remove_dir_all(game);
     }
 

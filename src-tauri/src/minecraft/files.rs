@@ -181,9 +181,11 @@ fn library_url(library: &crate::minecraft::version::Library, path: &str, classif
 }
 
 /// Строит план файлов client.jar, библиотек, нативов и индекса ассетов по version JSON.
+/// Все файлы Minecraft живут в общем кэше `shared_dir` (`shared/minecraft`), поэтому
+/// сборки одной версии переиспользуют их и не скачивают заново.
 pub fn plan_files(
     version: &VersionJson,
-    game_dir: &Path,
+    shared_dir: &Path,
     ctx: &RuleContext,
 ) -> Result<FilePlan, AppError> {
     let base_version_id = version.jar.clone().unwrap_or_else(|| version.id.clone());
@@ -203,7 +205,7 @@ pub fn plan_files(
         })?;
     let client_job = DownloadJob {
         url: client.url.clone(),
-        destination: game_dir
+        destination: shared_dir
             .join("versions")
             .join(&base_version_id)
             .join(format!("{base_version_id}.jar")),
@@ -215,7 +217,7 @@ pub fn plan_files(
         api_key: None,
     };
 
-    let libraries_dir = game_dir.join("libraries");
+    let libraries_dir = shared_dir.join("libraries");
     let mut library_jobs = Vec::new();
     let mut native_jobs = Vec::new();
     let mut classpath_library_paths = Vec::new();
@@ -289,7 +291,7 @@ pub fn plan_files(
     let asset_index = match &version.asset_index {
         Some(index) if !index.id.trim().is_empty() => {
             let safe_id = ensure_safe_relative(&index.id)?;
-            let path = game_dir.join("assets").join("indexes").join(format!(
+            let path = shared_dir.join("assets").join("indexes").join(format!(
                 "{}.json",
                 safe_id.to_string_lossy()
             ));
@@ -609,9 +611,10 @@ pub async fn ensure_files(
     reporter: &std::sync::Arc<TaskReporter>,
 ) -> Result<IntegrityReport, AppError> {
     let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
+    let shared_dir = state.paths.shared_minecraft_dir();
     let resolved = resolve_for_instance(state, instance).await?;
     let ctx = RuleContext::current(BTreeMap::new());
-    let mut plan = plan_files(&resolved.json, &game_dir, &ctx)?;
+    let mut plan = plan_files(&resolved.json, &shared_dir, &ctx)?;
     fill_missing_hashes(&state.http, &mut plan).await;
 
     let mut total_checked: u64 = 0;
@@ -642,6 +645,7 @@ pub async fn ensure_files(
         total_checked += jobs.len() as u64;
         if !jobs.is_empty() {
             reporter.set_stage("downloading", Some("Загрузка ассетов…"));
+            tracing::info!(assets = jobs.len(), "Загрузка ассетов Minecraft");
             repaired += download_jobs(&state.http, reporter, jobs, DOWNLOAD_CONCURRENCY)
                 .await?
                 .downloaded;
@@ -649,6 +653,7 @@ pub async fn ensure_files(
         parsed_index = Some(index);
     }
 
+    tracing::info!("Ассеты готовы, распаковка нативов");
     reporter.set_stage("extracting", Some("Распаковка нативов…"));
     let native_jobs = plan.native_jobs.clone();
     let natives_dir = game_dir.join("natives");
@@ -660,6 +665,7 @@ pub async fn ensure_files(
     if let Some(index) = &parsed_index {
         mirror_assets_if_needed(&plan, index, &game_dir, reporter.token().clone()).await?;
     }
+    tracing::info!("Файлы Minecraft готовы");
 
     Ok(IntegrityReport {
         checked: total_checked,
@@ -679,9 +685,10 @@ pub async fn verify_files(
     reporter: &std::sync::Arc<TaskReporter>,
 ) -> Result<IntegrityReport, AppError> {
     let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
+    let shared_dir = state.paths.shared_minecraft_dir();
     let resolved = resolve_for_instance(state, instance).await?;
     let ctx = RuleContext::current(BTreeMap::new());
-    let mut plan = plan_files(&resolved.json, &game_dir, &ctx)?;
+    let mut plan = plan_files(&resolved.json, &shared_dir, &ctx)?;
     fill_missing_hashes(&state.http, &mut plan).await;
 
     let mut repaired_pre: u64 = 0;
@@ -800,12 +807,12 @@ pub async fn verify_files(
     })
 }
 
-/// Абсолютные пути classpath: библиотеки (в порядке манифеста) + client.jar.
-pub fn classpath_for_plan(plan: &FilePlan, game_dir: &Path) -> Vec<PathBuf> {
+/// Абсолютные пути classpath: библиотеки (в порядке манифеста) из общего кэша + client.jar.
+pub fn classpath_for_plan(plan: &FilePlan, shared_dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = plan
         .classpath_library_paths
         .iter()
-        .map(|rel| game_dir.join("libraries").join(rel))
+        .map(|rel| shared_dir.join("libraries").join(rel))
         .collect();
     entries.push(plan.client_job.destination.clone());
     entries
@@ -856,16 +863,30 @@ mod tests {
             arch_bits: "64".to_string(),
             features: BTreeMap::new(),
         };
-        let game_dir = PathBuf::from("C:/game");
-        let plan = plan_files(&version, &game_dir, &ctx).expect("plan");
+        let shared_dir = PathBuf::from("C:/data/shared/minecraft");
+        let plan = plan_files(&version, &shared_dir, &ctx).expect("plan");
         assert!(plan.client_job.destination.ends_with("versions/1.21.1/1.21.1.jar"));
+        assert!(plan.client_job.destination.starts_with(&shared_dir));
         assert_eq!(plan.library_jobs.len(), 2);
         assert!(plan.library_jobs[0].url.starts_with("https://maven.fabricmc.net/net/fabricmc/intermediary/1.21.1/"));
+        assert!(plan.library_jobs[0].destination.starts_with(shared_dir.join("libraries")));
         assert_eq!(plan.native_jobs.len(), 1);
         assert_eq!(plan.native_jobs[0].excludes, vec!["META-INF/".to_string()]);
         assert!(plan.native_jobs[0].job.destination.ends_with("lwjgl-3.3.3-natives-windows-64.jar"));
         assert_eq!(plan.classpath_library_paths.len(), 2);
         assert!(plan.asset_index.is_some());
+        let index_path = plan.asset_index.as_ref().expect("index").path.clone();
+        assert!(index_path.starts_with(shared_dir.join("assets")));
+
+        // Вторая сборка той же версии использует те же файлы общего кэша.
+        let plan2 = plan_files(&version, &shared_dir, &ctx).expect("plan2");
+        assert_eq!(plan2.client_job.destination, plan.client_job.destination);
+        assert_eq!(plan2.library_jobs[0].destination, plan.library_jobs[0].destination);
+        assert_eq!(plan2.native_jobs[0].job.destination, plan.native_jobs[0].job.destination);
+        assert_eq!(
+            classpath_for_plan(&plan2, &shared_dir),
+            classpath_for_plan(&plan, &shared_dir)
+        );
     }
 
     #[test]

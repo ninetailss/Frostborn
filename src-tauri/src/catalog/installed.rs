@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use serde::Serialize;
@@ -27,6 +28,71 @@ pub struct InstalledFileDto {
     pub project_id: Option<String>,
     pub version_id: Option<String>,
     pub version_number: Option<String>,
+    /// Человеческое название из метаданных мода (fabric.mod.json / mods.toml и т.п.).
+    pub display_name: Option<String>,
+}
+
+fn read_zip_text(archive: &mut zip::ZipArchive<fs::File>, name: &str) -> Option<String> {
+    let mut entry = archive.by_name(name).ok()?;
+    if entry.size() > 256 * 1024 {
+        return None;
+    }
+    let mut text = String::new();
+    entry.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+fn clean_display_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() || trimmed.len() > 120 || trimmed.contains("${") || trimmed.contains('\n') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Достаёт человеческое название мода из его JAR (Fabric/Quilt/Forge/NeoForge).
+pub fn read_mod_display_name(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    if let Some(text) = read_zip_text(&mut archive, "fabric.mod.json") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(name) = value
+                .get("name")
+                .and_then(|value| value.as_str())
+                .and_then(clean_display_name)
+            {
+                return Some(name);
+            }
+        }
+    }
+    if let Some(text) = read_zip_text(&mut archive, "quilt.mod.json") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            let name = value
+                .get("quilt_loader")
+                .and_then(|loader| loader.get("metadata"))
+                .and_then(|metadata| metadata.get("name"))
+                .and_then(|value| value.as_str())
+                .or_else(|| value.get("name").and_then(|value| value.as_str()));
+            if let Some(name) = name.and_then(clean_display_name) {
+                return Some(name);
+            }
+        }
+    }
+    for meta in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+        if let Some(text) = read_zip_text(&mut archive, meta) {
+            for line in text.lines() {
+                let line = line.split('#').next().unwrap_or("").trim();
+                if let Some(rest) = line.strip_prefix("displayName") {
+                    if let Some((_, value)) = rest.split_once('=') {
+                        if let Some(name) = clean_display_name(value) {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -58,6 +124,7 @@ fn dto_from_file(
     enabled: bool,
     sha1: Option<String>,
     entry: Option<&ContentIndexEntry>,
+    display_name: Option<String>,
 ) -> InstalledFileDto {
     InstalledFileDto {
         file_name,
@@ -70,6 +137,7 @@ fn dto_from_file(
         project_id: entry.map(|e| e.project_id.clone()),
         version_id: entry.map(|e| e.version_id.clone()),
         version_number: entry.map(|e| e.version_number.clone()),
+        display_name,
     }
 }
 
@@ -103,6 +171,7 @@ fn scan_installed_sync(game_dir: &Path, index: &[ContentIndexEntry]) -> Vec<Inst
                     true,
                     None,
                     index_entry,
+                    None,
                 ));
             } else if file_type.is_file() {
                 if relative_dir == "mods" && !(name.ends_with(".jar") || name.ends_with(".jar.disabled")) {
@@ -111,6 +180,11 @@ fn scan_installed_sync(game_dir: &Path, index: &[ContentIndexEntry]) -> Vec<Inst
                 let enabled = !name.ends_with(".jar.disabled");
                 let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
                 let index_entry = find_index_entry(index, relative_dir, &name);
+                let display_name = if relative_dir == "mods" {
+                    read_mod_display_name(&full_path)
+                } else {
+                    None
+                };
                 out.push(dto_from_file(
                     relative_dir,
                     name,
@@ -119,6 +193,7 @@ fn scan_installed_sync(game_dir: &Path, index: &[ContentIndexEntry]) -> Vec<Inst
                     enabled,
                     None,
                     index_entry,
+                    display_name,
                 ));
             }
         }
@@ -233,6 +308,7 @@ pub async fn catalog_set_file_enabled(
     let entry = find_index_entry(&index, "mods", &new_name);
     let is_enabled = !new_name.ends_with(".jar.disabled");
     state.data_changed(entities::MODS, Some(instance_id));
+    let display_name = read_mod_display_name(&target_path);
     Ok(dto_from_file(
         "mods",
         new_name,
@@ -241,6 +317,7 @@ pub async fn catalog_set_file_enabled(
         is_enabled,
         None,
         entry,
+        display_name,
     ))
 }
 
@@ -303,7 +380,18 @@ mod tests {
         .unwrap();
         let id = created.instance.id.clone();
         let game_dir = game_dir_for_instance(&env.state.paths, &id).unwrap();
-        fs::write(game_dir.join("mods/sodium.jar"), b"jar").unwrap();
+        {
+            use std::io::Write;
+            let file = fs::File::create(game_dir.join("mods/sodium.jar")).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer
+                .write_all(br#"{"schemaVersion":1,"id":"sodium","name":"Sodium"}"#)
+                .unwrap();
+            writer.finish().unwrap();
+        }
         fs::write(game_dir.join("resourcepacks/pack.zip"), b"rp").unwrap();
         fs::create_dir_all(game_dir.join("shaderpacks/shader")).unwrap();
         fs::write(game_dir.join("shaderpacks/shader/a.fsh"), b"shader").unwrap();
@@ -327,6 +415,7 @@ mod tests {
         let sodium = listed.iter().find(|item| item.file_name == "sodium.jar").unwrap();
         assert!(sodium.enabled);
         assert_eq!(sodium.version_number.as_deref(), Some("0.5"));
+        assert_eq!(sodium.display_name.as_deref(), Some("Sodium"));
         assert!(listed.iter().any(|item| item.relative_dir == "shaderpacks" && item.is_directory));
 
         let disabled = catalog_set_file_enabled(&env.state, &id, "mods", "sodium.jar", false)

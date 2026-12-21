@@ -42,6 +42,7 @@ const TOAST_META: Record<ToastTone, { icon: LucideIcon; iconClass: string }> = {
 };
 
 const TOAST_DURATION_MS = 5200;
+const TOAST_ERROR_DURATION_MS = 10000;
 
 /** Карточка уведомления: таймер ставится на паузу при наведении и фокусе (WCAG 2.2.1). */
 function ToastCard({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number) => void }) {
@@ -50,8 +51,9 @@ function ToastCard({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: num
   const Icon = meta.icon;
 
   useEffect(() => {
-    if (toast.tone === "error" || paused) return;
-    const timer = window.setTimeout(() => onDismiss(toast.id), TOAST_DURATION_MS);
+    if (paused) return;
+    const duration = toast.tone === "error" ? TOAST_ERROR_DURATION_MS : TOAST_DURATION_MS;
+    const timer = window.setTimeout(() => onDismiss(toast.id), duration);
     return () => window.clearTimeout(timer);
   }, [toast.id, toast.tone, paused, onDismiss]);
 
@@ -70,7 +72,7 @@ function ToastCard({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: num
         aria-hidden="true"
       />
       <div className="min-w-0 flex-1">
-        <p className="text-sm font-medium leading-5 text-frost-text">{toast.title}</p>
+        <p className="break-words text-sm font-medium leading-5 text-frost-text">{toast.title}</p>
         {toast.description ? (
           <p className="mt-0.5 break-words text-xs leading-relaxed text-frost-muted">
             {toast.description}
@@ -98,15 +100,29 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const push = useCallback((input: ToastInput) => {
-    const id = nextId.current;
-    nextId.current += 1;
-    const item: ToastItem = {
-      id,
-      tone: input.tone ?? "info",
-      title: input.title,
-      description: input.description,
-    };
-    setToasts((previous) => [...previous.slice(-3), item]);
+    const tone = input.tone ?? "info";
+    const description = input.description?.trim() || undefined;
+    setToasts((previous) => {
+      // Одинаковые уведомления не дублируются: обновляем существующее, не плодя стопку.
+      const duplicate = previous.find(
+        (toast) =>
+          toast.tone === tone &&
+          toast.title === input.title &&
+          toast.description === description,
+      );
+      if (duplicate) {
+        return [...previous.filter((toast) => toast.id !== duplicate.id), duplicate];
+      }
+      const id = nextId.current;
+      nextId.current += 1;
+      const item: ToastItem = {
+        id,
+        tone,
+        title: input.title,
+        description,
+      };
+      return [...previous.slice(-2), item];
+    });
   }, []);
 
   const value = useMemo(() => ({ push }), [push]);
@@ -116,7 +132,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       {createPortal(
         <div
-          className="pointer-events-none fixed right-5 top-5 z-[80] flex w-[min(380px,calc(100vw-40px))] flex-col gap-2"
+          className="pointer-events-none fixed bottom-5 right-5 z-[80] flex w-[min(380px,calc(100vw-40px))] flex-col gap-2"
           aria-live="polite"
           aria-atomic="false"
         >

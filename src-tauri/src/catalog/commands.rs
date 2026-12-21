@@ -202,6 +202,10 @@ pub async fn catalog_search(
     let (modrinth_result, cf_result) = tokio::join!(modrinth_future, cf_future);
     let mut items = Vec::new();
     let mut total = 0u64;
+    let mut modrinth_failed = false;
+    let mut modrinth_network = false;
+    let mut cf_failed = false;
+    let mut cf_network = false;
 
     if let Some(status) = statuses.iter_mut().find(|status| status.source == CatalogSource::Modrinth) {
         match modrinth_result {
@@ -212,7 +216,10 @@ pub async fn catalog_search(
             Ok(None) => {}
             Err(err) => {
                 if filter != "curseforge" {
-                    status.message = Some(format!("Modrinth временно недоступен: {err}"));
+                    modrinth_failed = true;
+                    modrinth_network = err.code() == "NETWORK_ERROR";
+                    status.message = Some("Modrinth временно недоступен.".to_string());
+                    tracing::warn!(code = err.code(), error = %err, "Ошибка поиска Modrinth");
                 }
             }
         }
@@ -225,12 +232,41 @@ pub async fn catalog_search(
             }
             Ok(None) => {}
             Err(err) => {
+                cf_failed = true;
+                cf_network = err.code() == "NETWORK_ERROR";
                 status.enabled = false;
                 status.reason = Some(err.code().to_string());
-                status.message = Some(err.to_string());
+                status.message = Some(if cf_network {
+                    "CurseForge временно недоступен.".to_string()
+                } else {
+                    err.to_string()
+                });
+                tracing::warn!(code = err.code(), error = %err, "Ошибка поиска CurseForge");
             }
         }
     }
+
+    // Если все запрошенные источники упали и ничего не найдено — честная ошибка сети/каталога,
+    // а не пустое состояние «Ничего не найдено».
+    let modrinth_requested = filter != "curseforge";
+    let cf_requested = filter != "modrinth" && cf_enabled;
+    let any_requested_failed = (modrinth_requested && modrinth_failed) || (cf_requested && cf_failed);
+    if items.is_empty() && total == 0 && any_requested_failed {
+        let is_network = (modrinth_requested && modrinth_network) || (cf_requested && cf_network);
+        let (code, message) = if is_network {
+            (
+                "NETWORK_ERROR",
+                "Нет подключения к интернету. Проверьте соединение и попробуйте снова.",
+            )
+        } else {
+            (
+                "CATALOG_UNAVAILABLE",
+                "Не удалось загрузить каталог. Попробуйте ещё раз чуть позже.",
+            )
+        };
+        return Err(AppError::coded(code, message));
+    }
+
     items.sort_by(|a, b| b.downloads.cmp(&a.downloads).then_with(|| a.title.cmp(&b.title)));
     Ok(CatalogSearchResult {
         items,

@@ -71,7 +71,7 @@ export function CaptureHabitsModal({
       open={open}
       onClose={handleClose}
       title="Сохранить в «Мои привычки»"
-      description={`Снимок файлов из сборки «${instanceName}» заменит предыдущий.`}
+      description={`Настройки из сборки «${instanceName}» заменят предыдущие сохранённые.`}
       size="md"
       closeOnOverlay={!submitting}
       hideCloseButton={submitting}
@@ -86,7 +86,7 @@ export function CaptureHabitsModal({
             loading={submitting}
             onClick={() => void handleSave()}
           >
-            Сохранить снимок
+            Сохранить
           </Button>
         </>
       }
@@ -98,8 +98,8 @@ export function CaptureHabitsModal({
             setOptionsTxt(value);
             if (error) setError(null);
           }}
-          label="options.txt"
-          description="Настройки графики, управления и языка."
+          label="Настройки игры"
+          description="Графика, управление и язык."
           disabled={submitting}
         />
         <Switch
@@ -108,8 +108,8 @@ export function CaptureHabitsModal({
             setServersDat(value);
             if (error) setError(null);
           }}
-          label="servers.dat"
-          description="Список серверов."
+          label="Список серверов"
+          description="Сохранённые серверы в игре."
           disabled={submitting}
         />
         <Switch
@@ -124,7 +124,7 @@ export function CaptureHabitsModal({
         />
 
         <p className="pt-1 text-xs leading-relaxed text-frost-muted">
-          Отсутствующие файлы пропускаются. Автоприменение настраивается в «Общих настройках».
+          Чего нет в сборке — пропускается. Автоприменение настраивается в «Общих настройках».
         </p>
 
         {error ? (

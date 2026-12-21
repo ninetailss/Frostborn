@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   Archive,
   Bookmark,
+  ChevronDown,
+  Code2,
   Copy,
   ExternalLink,
   Eye,
@@ -96,6 +98,11 @@ function joinPath(base: string, child: string): string {
 export function SettingsPage() {
   const { push } = useToast();
   const { openFolderSafe, openLinkSafe } = useShellActions();
+  const [searchParams] = useSearchParams();
+  const [devOpen, setDevOpen] = useState(searchParams.get("dev") === "1");
+  useEffect(() => {
+    if (searchParams.get("dev") === "1") setDevOpen(true);
+  }, [searchParams]);
 
   const resource = useResource<SettingsData>(async () => {
     const [config, appInfo] = await Promise.all([api.getConfig(), api.getAppInfo()]);
@@ -309,8 +316,8 @@ export function SettingsPage() {
     try {
       const report = await api.applyHabits(habitTarget.id);
       const parts: string[] = [];
-      if (report.optionsTxt) parts.push("options.txt");
-      if (report.serversDat) parts.push("servers.dat");
+      if (report.optionsTxt) parts.push("настройки игры");
+      if (report.serversDat) parts.push("серверы");
       if (report.resourcepacks > 0) parts.push(`ресурспаков: ${report.resourcepacks}`);
       setHabitConfirm(null);
       habitsResource.reload();
@@ -340,13 +347,13 @@ export function SettingsPage() {
       habitsResource.reload();
       push({
         tone: "success",
-        title: "Снимок привычек удалён",
-        description: "Сохранённые настройки, серверы и ресурспаки удалены.",
+        title: "Сохранённые привычки удалены",
+        description: "Настройки игры, серверы и ресурспаки из «Моих привычек» удалены.",
       });
     } catch (reason) {
       const error = toAppError(reason);
       setHabitError(error.message);
-      push({ tone: "error", title: "Не удалось сбросить снимок", description: error.message });
+      push({ tone: "error", title: "Не удалось удалить привычки", description: error.message });
     } finally {
       setHabitClearBusy(false);
     }
@@ -376,7 +383,7 @@ export function SettingsPage() {
     <div>
       <PageHeader
         title="Общие настройки"
-        description="Параметры Frostborn для всех сборок: интеграции, значения запуска по умолчанию, «Мои привычки» и бэкапы."
+        description="Значения запуска по умолчанию, «Мои привычки» и бэкапы миров для всех сборок."
       />
 
       {resource.error ? (
@@ -391,239 +398,6 @@ export function SettingsPage() {
       <form onSubmit={handleSubmit} noValidate>
         <div className="grid items-start gap-5 xl:grid-cols-2">
         <div className="space-y-5">
-          <Card className="p-5">
-            <CardHeader
-              icon={KeyRound}
-              title="Аккаунты и API"
-              description="Параметры интеграций. Секреты не показываются после сохранения."
-            />
-            <div className="mt-5 space-y-4">
-              <Field
-                label="Microsoft client ID"
-                htmlFor="settings-ms-client-id"
-                hint="Публичный ID приложения Microsoft для входа в аккаунт."
-              >
-                <Input
-                  id="settings-ms-client-id"
-                  name="microsoft-client-id"
-                  value={form.microsoftClientId}
-                  onChange={(event) =>
-                    patchForm((previous) => ({
-                      ...previous,
-                      microsoftClientId: event.target.value,
-                    }))
-                  }
-                  placeholder="Client ID приложения Microsoft"
-                  className="font-mono text-xs"
-                  spellCheck={false}
-                  autoComplete="off"
-                  disabled={saving}
-                />
-              </Field>
-
-              <div className="space-y-3 rounded-xl border border-slate-800/75 bg-frost-bg/25 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-medium text-frost-muted">
-                    Приложение Ely.by
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    icon={ExternalLink}
-                    onClick={() => openLinkSafe("https://account.ely.by/dev/applications")}
-                    title="Открыть account.ely.by/dev/applications в браузере"
-                  >
-                    Регистрация приложения
-                  </Button>
-                </div>
-                <Field label="Ely.by client ID" htmlFor="settings-ely-client-id">
-                  <Input
-                    id="settings-ely-client-id"
-                    name="elyby-client-id"
-                    value={form.elybyClientId}
-                    onChange={(event) =>
-                      patchForm((previous) => ({
-                        ...previous,
-                        elybyClientId: event.target.value,
-                      }))
-                    }
-                    placeholder="clientId приложения Ely.by"
-                    className="font-mono text-xs"
-                    spellCheck={false}
-                    autoComplete="off"
-                    disabled={saving}
-                  />
-                </Field>
-                <Field
-                  label="Ely.by client secret"
-                  htmlFor="settings-ely-secret"
-                  hint="Секрет приложения Ely.by. Redirect URI: http://127.0.0.1."
-                >
-                  <div className="relative">
-                    <Input
-                      id="settings-ely-secret"
-                      name="elyby-client-secret"
-                      type={showElySecret ? "text" : "password"}
-                      value={elySecretInput}
-                      onChange={(event) => {
-                        setElySecretInput(event.target.value);
-                        if (clearElySecret) setClearElySecret(false);
-                        if (saveError) setSaveError(null);
-                      }}
-                      placeholder={
-                        clearElySecret
-                          ? "Секрет будет удалён после сохранения"
-                          : config.elybyClientSecretSet
-                            ? "Новый секрет заменит сохранённый"
-                            : "Client secret Ely.by"
-                      }
-                      className="pr-10 font-mono text-xs"
-                      spellCheck={false}
-                      autoComplete="off"
-                      disabled={saving || clearElySecret}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowElySecret((value) => !value)}
-                      disabled={saving || clearElySecret || elySecretInput.length === 0}
-                      className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-frost-muted transition-colors hover:bg-white/[0.05] hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-40"
-                      aria-label={showElySecret ? "Скрыть секрет Ely.by" : "Показать секрет Ely.by"}
-                      title={showElySecret ? "Скрыть секрет" : "Показать секрет"}
-                    >
-                      {showElySecret ? (
-                        <EyeOff className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
-                      ) : (
-                        <Eye className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
-                      )}
-                    </button>
-                  </div>
-                </Field>
-                {config.elybyClientSecretSet && !clearElySecret ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-2 text-xs text-frost-muted">
-                    <span>
-                      Секрет сохранён:{" "}
-                      <span className="font-mono text-frost-muted">{config.elybyClientSecretHint}</span>
-                    </span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={saving}
-                      onClick={() => {
-                        setClearElySecret(true);
-                        setElySecretInput("");
-                        if (saveError) setSaveError(null);
-                      }}
-                    >
-                      Сбросить секрет
-                    </Button>
-                  </div>
-                ) : clearElySecret ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-2 text-xs text-frost-warning">
-                    <span>Секрет Ely.by будет удалён после сохранения настроек.</span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={saving}
-                      onClick={() => setClearElySecret(false)}
-                    >
-                      Отменить
-                    </Button>
-                  </div>
-                ) : null}
-              </div>
-
-              <Field
-                label="CurseForge API key"
-                htmlFor="settings-cf-key"
-                hint="Нужен для поиска и установки контента с CurseForge."
-              >
-                <div className="relative">
-                  <Input
-                    id="settings-cf-key"
-                    name="curseforge-api-key"
-                    type={showCfKey ? "text" : "password"}
-                    value={cfKeyInput}
-                    onChange={(event) => {
-                      setCfKeyInput(event.target.value);
-                      if (clearCfKey) setClearCfKey(false);
-                      if (saveError) setSaveError(null);
-                    }}
-                    placeholder={
-                      clearCfKey
-                        ? "Ключ будет удалён после сохранения"
-                        : config.curseforgeApiKeySet
-                          ? config.curseforgeApiKeyBuiltin
-                            ? "Новый ключ заменит встроенный"
-                            : "Новый ключ заменит сохранённый"
-                          : "API-ключ CurseForge"
-                    }
-                    className="pr-10 font-mono text-xs"
-                    spellCheck={false}
-                    autoComplete="off"
-                    disabled={saving || clearCfKey}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCfKey((value) => !value)}
-                    disabled={saving || clearCfKey || cfKeyInput.length === 0}
-                    className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-frost-muted transition-colors hover:bg-white/[0.05] hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-40"
-                    aria-label={showCfKey ? "Скрыть API-ключ" : "Показать API-ключ"}
-                    title={showCfKey ? "Скрыть ключ" : "Показать ключ"}
-                  >
-                    {showCfKey ? (
-                      <EyeOff className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
-                    ) : (
-                      <Eye className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
-              </Field>
-
-              {config.curseforgeApiKeySet && !clearCfKey ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-2 text-xs text-frost-muted">
-                  <span className="inline-flex flex-wrap items-center gap-2">
-                    <KeyRound className="h-4 w-4 text-frost-success" strokeWidth={1.9} aria-hidden="true" />
-                    <span>
-                      {config.curseforgeApiKeyBuiltin ? "Встроенный ключ активен: " : "Ключ сохранён: "}
-                      <span className="font-mono text-frost-muted">{config.curseforgeApiKeyHint}</span>
-                    </span>
-                  </span>
-                  {config.curseforgeApiKeyBuiltin ? (
-                    <span className="text-frost-muted">Работает из коробки — можно заменить своим ключом.</span>
-                  ) : (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={saving}
-                      onClick={() => {
-                        setClearCfKey(true);
-                        setCfKeyInput("");
-                        if (saveError) setSaveError(null);
-                      }}
-                    >
-                      Сбросить ключ
-                    </Button>
-                  )}
-                </div>
-              ) : clearCfKey ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-2 text-xs text-frost-warning">
-                  <span>
-                    {config.curseforgeApiKeyBuiltinAvailable
-                      ? "Сохранённый ключ будет удалён — продолжит использоваться встроенный ключ."
-                      : "Ключ CurseForge будет удалён после сохранения настроек."}
-                  </span>
-                  <Button variant="secondary" size="sm" disabled={saving} onClick={() => setClearCfKey(false)}>
-                    Отменить
-                  </Button>
-                </div>
-              ) : (
-                <div className="rounded-xl border border-slate-800/75 bg-frost-bg/35 px-4 py-3 text-xs leading-relaxed text-frost-muted">
-                  Ключ не задан — CurseForge недоступен, каталог работает через Modrinth.
-                </div>
-              )}
-            </div>
-          </Card>
-
           <Card className="p-5">
             <CardHeader
               icon={SlidersHorizontal}
@@ -643,14 +417,23 @@ export function SettingsPage() {
                 />
               </fieldset>
 
-              <div>
-                <div className="mb-2 text-sm font-medium leading-5 text-frost-muted">Пресет JVM</div>
-                <JvmPresetField
-                  value={form.preset}
-                  onChange={(preset) => patchForm((previous) => ({ ...previous, preset }))}
-                  disabled={saving}
-                />
-              </div>
+              <details className="group rounded-xl border border-slate-800/80 bg-frost-bg/30">
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-4 py-3 text-sm font-medium text-frost-muted transition-colors hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 [&::-webkit-details-marker]:hidden">
+                  <span>Для продвинутых: сборщик мусора JVM</span>
+                  <ChevronDown
+                    className="h-4 w-4 shrink-0 transition-transform duration-150 group-open:rotate-180"
+                    strokeWidth={1.9}
+                    aria-hidden="true"
+                  />
+                </summary>
+                <div className="border-t border-slate-800/60 p-4">
+                  <JvmPresetField
+                    value={form.preset}
+                    onChange={(preset) => patchForm((previous) => ({ ...previous, preset }))}
+                    disabled={saving}
+                  />
+                </div>
+              </details>
 
               <fieldset>
                 <legend className="mb-2 text-sm font-medium leading-5 text-frost-muted">
@@ -709,9 +492,13 @@ export function SettingsPage() {
             <CardHeader
               icon={Bookmark}
               title="Мои привычки"
-              description="Настройки, серверы и ресурспаки, которые применяются к новым сборкам."
+              description="Переносит графику, сервера и ресурспаки в новые сборки."
             />
             <div className="mt-5 space-y-2">
+              <p className="px-1 text-xs leading-relaxed text-frost-muted">
+                Сохраните настройки игры, серверы и ресурспаки один раз — и каждая новая сборка (и
+                сборка от друга) сразу будет с ними.
+              </p>
               <Switch
                 checked={form.habits.enabled}
                 onChange={(enabled) =>
@@ -721,9 +508,14 @@ export function SettingsPage() {
                   }))
                 }
                 label="Автоприменение привычек"
-                description="Применять сохранённый снимок к новым сборкам."
+                description="Применять сохранённые привычки к новым сборкам."
                 disabled={saving}
               />
+              {!form.habits.enabled ? (
+                <p className="px-1 pb-1 text-xs leading-relaxed text-frost-muted">
+                  Включите автоприменение — и ниже можно выбрать, что переносить.
+                </p>
+              ) : null}
               <div className="ml-1 space-y-0.5 border-l border-slate-800/70 pl-3">
                 <Switch
                   checked={form.habits.applyOnCreate}
@@ -735,7 +527,7 @@ export function SettingsPage() {
                   }
                   label="Применять к новым сборкам"
                   description="При создании сборки, установке модпака и получении сборки от друга."
-                  disabled={saving}
+                  disabled={saving || !form.habits.enabled}
                 />
                 <Switch
                   checked={form.habits.applyOnImport}
@@ -747,13 +539,13 @@ export function SettingsPage() {
                   }
                   label="Применять при импорте"
                   description="К импортированным сборкам."
-                  disabled={saving}
+                  disabled={saving || !form.habits.enabled}
                 />
               </div>
 
               <div className="border-t border-slate-800/60 pt-2">
                 <div className="px-1 pb-1 text-xs font-medium text-frost-muted">
-                  Что переносить из снимка
+                  Что переносить
                 </div>
                 <Switch
                   checked={form.habits.applyOptions}
@@ -763,9 +555,9 @@ export function SettingsPage() {
                       habits: { ...previous.habits, applyOptions },
                     }))
                   }
-                  label="options.txt"
-                  description="Настройки графики, управления и языка."
-                  disabled={saving}
+                  label="Настройки игры"
+                  description="Графика, управление и язык."
+                  disabled={saving || !form.habits.enabled}
                 />
                 <Switch
                   checked={form.habits.applyServers}
@@ -775,9 +567,9 @@ export function SettingsPage() {
                       habits: { ...previous.habits, applyServers },
                     }))
                   }
-                  label="servers.dat"
-                  description="Список серверов."
-                  disabled={saving}
+                  label="Список серверов"
+                  description="Сохранённые серверы в игре."
+                  disabled={saving || !form.habits.enabled}
                 />
                 <Switch
                   checked={form.habits.applyResourcepacks}
@@ -789,16 +581,16 @@ export function SettingsPage() {
                   }
                   label="Ресурспаки"
                   description="Файлы ресурспаков; одноимённые заменяются."
-                  disabled={saving}
+                  disabled={saving || !form.habits.enabled}
                 />
               </div>
 
               <div className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1 basis-48">
-                    <div className="text-sm font-medium text-frost-text">Снимок привычек</div>
+                    <div className="text-sm font-medium text-frost-text">Сохранённые привычки</div>
                     {habitsResource.loading && !habitsResource.data ? (
-                      <p className="mt-1 text-xs text-frost-muted">Загрузка состояния снимка…</p>
+                      <p className="mt-1 text-xs text-frost-muted">Загрузка сохранённых привычек…</p>
                     ) : habitsResource.error ? (
                       <div className="mt-1 space-y-2 text-xs text-frost-danger">
                         <p>{habitsResource.error.message}</p>
@@ -809,16 +601,16 @@ export function SettingsPage() {
                     ) : habitsResource.data ? (
                       <div className="mt-2 space-y-1 text-xs leading-relaxed text-frost-muted">
                         <div>
-                          Сохранён {formatDate(habitsResource.data.capturedAt)} · сборка «
+                          Сохранено {formatDate(habitsResource.data.capturedAt)} · сборка «
                           <span className="text-frost-muted">{habitsResource.data.sourceInstanceName}</span>
                           » · {formatBytes(habitsResource.data.sizeBytes)}
                         </div>
                         <div className="flex flex-wrap gap-1.5">
                           <Badge tone={habitsResource.data.optionsTxt ? "success" : "neutral"}>
-                            options.txt {habitsResource.data.optionsTxt ? "есть" : "нет"}
+                            Настройки игры: {habitsResource.data.optionsTxt ? "есть" : "нет"}
                           </Badge>
                           <Badge tone={habitsResource.data.serversDat ? "success" : "neutral"}>
-                            servers.dat {habitsResource.data.serversDat ? "есть" : "нет"}
+                            Серверы: {habitsResource.data.serversDat ? "есть" : "нет"}
                           </Badge>
                           <Badge tone={habitsResource.data.resourcepackCount > 0 ? "success" : "neutral"}>
                             ресурспаков: {habitsResource.data.resourcepackCount}
@@ -827,7 +619,7 @@ export function SettingsPage() {
                       </div>
                     ) : (
                       <p className="mt-1 text-xs leading-relaxed text-frost-muted">
-                        Снимок ещё не сохранён. Откройте сборку → «Обзор» → «Сохранить в „Мои
+                        Привычки ещё не сохранены. Откройте сборку → «Обзор» → «Сохранить в „Мои
                         привычки“».{" "}
                         <Link
                           to="/instances"
@@ -843,7 +635,7 @@ export function SettingsPage() {
                 {habitsResource.data ? (
                   <div className="mt-4 space-y-3 border-t border-slate-800/60 pt-4">
                     <Field
-                      label="Применить снимок к сборке"
+                      label="Применить к сборке"
                       htmlFor="settings-habits-target"
                       hint="Для существующих сборок привычки применяются вручную."
                     >
@@ -891,7 +683,7 @@ export function SettingsPage() {
                           setHabitConfirm("clear");
                         }}
                       >
-                        Сбросить снимок
+                        Удалить привычки
                       </Button>
                     </div>
                     {habitTarget?.running ? (
@@ -913,7 +705,7 @@ export function SettingsPage() {
             <CardHeader
               icon={Archive}
               title="Бэкапы миров"
-              description="Резервные копии миров перед запуском и синхронизацией."
+              description="Если игра сломает мир или мод удалит постройки — вернёте мир за пару кликов."
             />
             <div className="mt-5 space-y-2">
               <Switch
@@ -1063,6 +855,267 @@ export function SettingsPage() {
         </div>
       </Card>
 
+      <details
+        open={devOpen}
+        onToggle={(event) => setDevOpen(event.currentTarget.open)}
+        className="group mt-5 rounded-2xl border border-slate-800/80 bg-frost-card/70 backdrop-blur-xl"
+      >
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-2xl px-5 py-4 transition-colors hover:bg-white/[0.02] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 [&::-webkit-details-marker]:hidden">
+          <span className="flex min-w-0 items-center gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-800/80 bg-frost-bg/50 text-frost-muted">
+              <Code2 className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-base font-semibold leading-6 tracking-tight text-frost-text">
+                Для разработчиков
+              </span>
+              <span className="mt-0.5 block text-sm leading-relaxed text-frost-muted">
+                Client ID, секреты входа и API-ключи. Обычному игроку это не нужно.
+              </span>
+            </span>
+          </span>
+          <ChevronDown
+            className="h-4 w-4 shrink-0 text-frost-muted transition-transform duration-150 group-open:rotate-180"
+            strokeWidth={1.9}
+            aria-hidden="true"
+          />
+        </summary>
+        <div className="border-t border-slate-800/60 p-5">
+              <Card className="p-5">
+                <CardHeader
+                  icon={KeyRound}
+                  title="Аккаунты и API"
+                  description="Параметры интеграций. Секреты не показываются после сохранения."
+                />
+                <div className="mt-5 space-y-4">
+                  <Field
+                    label="Microsoft client ID"
+                    htmlFor="settings-ms-client-id"
+                    hint="Публичный ID приложения Microsoft для входа в аккаунт."
+                  >
+                    <Input
+                      id="settings-ms-client-id"
+                      name="microsoft-client-id"
+                      value={form.microsoftClientId}
+                      onChange={(event) =>
+                        patchForm((previous) => ({
+                          ...previous,
+                          microsoftClientId: event.target.value,
+                        }))
+                      }
+                      placeholder="Client ID приложения Microsoft"
+                      className="font-mono text-xs"
+                      spellCheck={false}
+                      autoComplete="off"
+                      disabled={saving}
+                    />
+                  </Field>
+    
+                  <div className="space-y-3 rounded-xl border border-slate-800/75 bg-frost-bg/25 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-medium text-frost-muted">
+                        Приложение Ely.by
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={ExternalLink}
+                        onClick={() => openLinkSafe("https://account.ely.by/dev/applications")}
+                        title="Открыть account.ely.by/dev/applications в браузере"
+                      >
+                        Регистрация приложения
+                      </Button>
+                    </div>
+                    <Field label="Ely.by client ID" htmlFor="settings-ely-client-id">
+                      <Input
+                        id="settings-ely-client-id"
+                        name="elyby-client-id"
+                        value={form.elybyClientId}
+                        onChange={(event) =>
+                          patchForm((previous) => ({
+                            ...previous,
+                            elybyClientId: event.target.value,
+                          }))
+                        }
+                        placeholder="clientId приложения Ely.by"
+                        className="font-mono text-xs"
+                        spellCheck={false}
+                        autoComplete="off"
+                        disabled={saving}
+                      />
+                    </Field>
+                    <Field
+                      label="Ely.by client secret"
+                      htmlFor="settings-ely-secret"
+                      hint="Секрет приложения Ely.by. Redirect URI: http://127.0.0.1."
+                    >
+                      <div className="relative">
+                        <Input
+                          id="settings-ely-secret"
+                          name="elyby-client-secret"
+                          type={showElySecret ? "text" : "password"}
+                          value={elySecretInput}
+                          onChange={(event) => {
+                            setElySecretInput(event.target.value);
+                            if (clearElySecret) setClearElySecret(false);
+                            if (saveError) setSaveError(null);
+                          }}
+                          placeholder={
+                            clearElySecret
+                              ? "Секрет будет удалён после сохранения"
+                              : config.elybyClientSecretSet
+                                ? "Новый секрет заменит сохранённый"
+                                : "Client secret Ely.by"
+                          }
+                          className="pr-10 font-mono text-xs"
+                          spellCheck={false}
+                          autoComplete="off"
+                          disabled={saving || clearElySecret}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowElySecret((value) => !value)}
+                          disabled={saving || clearElySecret || elySecretInput.length === 0}
+                          className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-frost-muted transition-colors hover:bg-white/[0.05] hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-40"
+                          aria-label={showElySecret ? "Скрыть секрет Ely.by" : "Показать секрет Ely.by"}
+                          title={showElySecret ? "Скрыть секрет" : "Показать секрет"}
+                        >
+                          {showElySecret ? (
+                            <EyeOff className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
+                          ) : (
+                            <Eye className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </Field>
+                    {config.elybyClientSecretSet && !clearElySecret ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-2 text-xs text-frost-muted">
+                        <span>
+                          Секрет сохранён:{" "}
+                          <span className="font-mono text-frost-muted">{config.elybyClientSecretHint}</span>
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={saving}
+                          onClick={() => {
+                            setClearElySecret(true);
+                            setElySecretInput("");
+                            if (saveError) setSaveError(null);
+                          }}
+                        >
+                          Сбросить секрет
+                        </Button>
+                      </div>
+                    ) : clearElySecret ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-2 text-xs text-frost-warning">
+                        <span>Секрет Ely.by будет удалён после сохранения настроек.</span>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={saving}
+                          onClick={() => setClearElySecret(false)}
+                        >
+                          Отменить
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+    
+                  <Field
+                    label="CurseForge API key"
+                    htmlFor="settings-cf-key"
+                    hint="Нужен для поиска и установки контента с CurseForge."
+                  >
+                    <div className="relative">
+                      <Input
+                        id="settings-cf-key"
+                        name="curseforge-api-key"
+                        type={showCfKey ? "text" : "password"}
+                        value={cfKeyInput}
+                        onChange={(event) => {
+                          setCfKeyInput(event.target.value);
+                          if (clearCfKey) setClearCfKey(false);
+                          if (saveError) setSaveError(null);
+                        }}
+                        placeholder={
+                          clearCfKey
+                            ? "Ключ будет удалён после сохранения"
+                            : config.curseforgeApiKeySet
+                              ? config.curseforgeApiKeyBuiltin
+                                ? "Новый ключ заменит встроенный"
+                                : "Новый ключ заменит сохранённый"
+                              : "API-ключ CurseForge"
+                        }
+                        className="pr-10 font-mono text-xs"
+                        spellCheck={false}
+                        autoComplete="off"
+                        disabled={saving || clearCfKey}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowCfKey((value) => !value)}
+                        disabled={saving || clearCfKey || cfKeyInput.length === 0}
+                        className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-frost-muted transition-colors hover:bg-white/[0.05] hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-40"
+                        aria-label={showCfKey ? "Скрыть API-ключ" : "Показать API-ключ"}
+                        title={showCfKey ? "Скрыть ключ" : "Показать ключ"}
+                      >
+                        {showCfKey ? (
+                          <EyeOff className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
+                        ) : (
+                          <Eye className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </Field>
+    
+                  {config.curseforgeApiKeySet && !clearCfKey ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-2 text-xs text-frost-muted">
+                      <span className="inline-flex flex-wrap items-center gap-2">
+                        <KeyRound className="h-4 w-4 text-frost-success" strokeWidth={1.9} aria-hidden="true" />
+                        <span>
+                          {config.curseforgeApiKeyBuiltin ? "Встроенный ключ активен: " : "Ключ сохранён: "}
+                          <span className="font-mono text-frost-muted">{config.curseforgeApiKeyHint}</span>
+                        </span>
+                      </span>
+                      {config.curseforgeApiKeyBuiltin ? (
+                        <span className="text-frost-muted">Работает из коробки — можно заменить своим ключом.</span>
+                      ) : (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={saving}
+                          onClick={() => {
+                            setClearCfKey(true);
+                            setCfKeyInput("");
+                            if (saveError) setSaveError(null);
+                          }}
+                        >
+                          Сбросить ключ
+                        </Button>
+                      )}
+                    </div>
+                  ) : clearCfKey ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-2 text-xs text-frost-warning">
+                      <span>
+                        {config.curseforgeApiKeyBuiltinAvailable
+                          ? "Сохранённый ключ будет удалён — продолжит использоваться встроенный ключ."
+                          : "Ключ CurseForge будет удалён после сохранения настроек."}
+                      </span>
+                      <Button variant="secondary" size="sm" disabled={saving} onClick={() => setClearCfKey(false)}>
+                        Отменить
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-slate-800/75 bg-frost-bg/35 px-4 py-3 text-xs leading-relaxed text-frost-muted">
+                      Ключ не задан — CurseForge недоступен, каталог работает через Modrinth.
+                    </div>
+                  )}
+                </div>
+              </Card>
+        </div>
+      </details>
+
       {saveError ? (
         <div
           role="alert"
@@ -1130,9 +1183,9 @@ export function SettingsPage() {
 
       <ConfirmDialog
         open={habitConfirm === "clear"}
-        title="Сбросить снимок привычек?"
-        description="Сохранённые настройки, серверы и ресурспаки будут удалены. Настройки автоприменения останутся."
-        confirmLabel="Сбросить снимок"
+        title="Удалить сохранённые привычки?"
+        description="Настройки игры, серверы и ресурспаки из «Моих привычек» будут удалены. Настройки автоприменения останутся."
+        confirmLabel="Удалить привычки"
         tone="danger"
         loading={habitClearBusy}
         onConfirm={() => void handleClearHabits()}

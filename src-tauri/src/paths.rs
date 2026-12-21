@@ -7,15 +7,13 @@ use uuid::Uuid;
 use crate::error::AppError;
 
 /// Каталоги игрового окружения внутри `instances/<id>/.minecraft`.
+/// Общие `assets/`, `libraries/` и `versions/` живут в `<DATA_DIR>/shared/minecraft`.
 pub const GAME_SUBDIRS: &[&str] = &[
     "mods",
     "config",
     "resourcepacks",
     "shaderpacks",
     "saves",
-    "versions",
-    "libraries",
-    "assets",
     "natives",
     "logs",
     "crash-reports",
@@ -59,7 +57,13 @@ impl AppPaths {
         }
         let paths = Self::from_root(root);
         paths.migrate_legacy_instance_dirs();
+        paths.migrate_legacy_instance_caches();
         Ok(paths)
+    }
+
+    /// Общий каталог Minecraft-кэша (`versions/`, `libraries/`, `assets/`) для всех сборок.
+    pub fn shared_minecraft_dir(&self) -> PathBuf {
+        self.shared_dir.join("minecraft")
     }
 
     pub fn from_root(root: PathBuf) -> Self {
@@ -84,10 +88,12 @@ impl AppPaths {
     }
 
     pub fn ensure_dirs(&self) -> Result<(), AppError> {
+        let shared_minecraft = self.shared_minecraft_dir();
         let dirs = [
             &self.root,
             &self.instances_dir,
             &self.shared_dir,
+            &shared_minecraft,
             &self.habits_dir,
             &self.backups_dir,
             &self.runtimes_dir,
@@ -244,10 +250,62 @@ impl AppPaths {
         }
     }
 
+    /// Переносит общие кэши (`assets/`, `libraries/`, `versions/`) из старых сборок
+    /// в `<DATA_DIR>/shared/minecraft`, чтобы не скачивать их заново после обновления.
+    pub fn migrate_legacy_instance_caches(&self) {
+        let shared = self.shared_minecraft_dir();
+        let Ok(entries) = fs::read_dir(&self.instances_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let minecraft = path.join(".minecraft");
+            for subdir in ["assets", "libraries", "versions"] {
+                let source = minecraft.join(subdir);
+                if !source.is_dir() {
+                    continue;
+                }
+                let target = shared.join(subdir);
+                let _ = merge_move_dir(&source, &target);
+                let _ = fs::remove_dir_all(&source);
+            }
+        }
+    }
+
     pub fn backups_dir_for(&self, id: &str) -> Result<PathBuf, AppError> {
         let uuid = parse_instance_id(id)?;
         Ok(self.backups_dir.join(uuid.to_string()))
     }
+}
+
+/// Рекурсивно переносит файлы из `src` в `dst`; существующие в `dst` файлы не перезаписываются.
+fn merge_move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            merge_move_dir(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            if target.exists() {
+                let _ = fs::remove_file(entry.path());
+            } else if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+                if fs::rename(entry.path(), &target).is_err() {
+                    fs::copy(entry.path(), &target)?;
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Безопасное имя папки из названия сборки (без запрещённых в Windows символов).
@@ -400,6 +458,45 @@ mod tests {
             renamed.file_name().unwrap().to_string_lossy(),
             "Новое имя (5627dd98)"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn migrates_legacy_instance_caches_into_shared_minecraft() {
+        let root = temp_root("caches");
+        let paths = AppPaths::from_root(root.clone());
+        let instance = paths.instances_dir.join("Pack (12345678)");
+        let mc = instance.join(".minecraft");
+        fs::create_dir_all(mc.join("assets/objects/ab")).unwrap();
+        fs::write(mc.join("assets/objects/ab/hash"), b"asset").unwrap();
+        fs::create_dir_all(mc.join("libraries/com/example")).unwrap();
+        fs::write(mc.join("libraries/com/example/lib.jar"), b"lib").unwrap();
+        fs::create_dir_all(mc.join("versions/1.21.1")).unwrap();
+        fs::write(mc.join("versions/1.21.1/1.21.1.json"), b"{}").unwrap();
+        fs::create_dir_all(mc.join("saves/world")).unwrap();
+        // Уже существующий в shared файл не перезаписывается.
+        let shared = paths.shared_minecraft_dir();
+        fs::create_dir_all(shared.join("libraries/com/example")).unwrap();
+        fs::write(shared.join("libraries/com/example/lib.jar"), b"shared").unwrap();
+
+        paths.migrate_legacy_instance_caches();
+
+        assert_eq!(
+            fs::read(shared.join("assets/objects/ab/hash")).unwrap(),
+            b"asset"
+        );
+        assert_eq!(
+            fs::read(shared.join("libraries/com/example/lib.jar")).unwrap(),
+            b"shared"
+        );
+        assert_eq!(
+            fs::read(shared.join("versions/1.21.1/1.21.1.json")).unwrap(),
+            b"{}"
+        );
+        assert!(!mc.join("assets").exists());
+        assert!(!mc.join("libraries").exists());
+        assert!(!mc.join("versions").exists());
+        assert!(mc.join("saves/world").is_dir());
         let _ = fs::remove_dir_all(root);
     }
 

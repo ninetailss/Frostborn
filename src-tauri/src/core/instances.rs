@@ -233,8 +233,9 @@ pub struct InstanceDetailDto {
     #[serde(flatten)]
     pub instance: InstanceDto,
     pub paths: InstancePathsDto,
-    /// На Этапе 1 игровые сессии ещё не запускаются; поле станет динамическим на Этапе 3.
     pub running: bool,
+    /// Игровое окно инициализировано (имеет смысл только при `running = true`).
+    pub game_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -406,9 +407,9 @@ pub fn validate_java(java: JavaSettings) -> Result<JavaSettings, AppError> {
                 ));
             }
             if let Some(major) = java.major {
-                if !matches!(major, 8 | 17 | 21) {
+                if !crate::java::is_supported_major(major) {
                     return Err(AppError::invalid_input(
-                        "Поддерживаются только major-версии Java 8, 17 и 21.",
+                        "Поддерживаются только major-версии Java 8, 17, 21 и 25.",
                     ));
                 }
             }
@@ -446,9 +447,10 @@ fn detail_from_instance(
     paths: &AppPaths,
     instance: Instance,
     running: bool,
+    game_ready: bool,
 ) -> Result<InstanceDetailDto, AppError> {
     let instance_dir = paths.instance_dir(&instance.id)?;
-    detail_from_instance_in_dir(paths, instance, instance_dir, running)
+    detail_from_instance_in_dir(paths, instance, instance_dir, running, game_ready)
 }
 
 fn detail_from_instance_in_dir(
@@ -456,6 +458,7 @@ fn detail_from_instance_in_dir(
     instance: Instance,
     instance_dir: PathBuf,
     running: bool,
+    game_ready: bool,
 ) -> Result<InstanceDetailDto, AppError> {
     let game_dir = instance_dir.join(".minecraft");
     let path_dto = InstancePathsDto {
@@ -469,6 +472,7 @@ fn detail_from_instance_in_dir(
         instance: InstanceDto::from(&instance),
         paths: path_dto,
         running,
+        game_ready: running && game_ready,
     })
 }
 
@@ -576,6 +580,7 @@ pub async fn list_instances(state: &AppState) -> Result<InstanceListDto, AppErro
             instance,
             entry.path(),
             state.session_hub.is_running(&folder_uuid),
+            state.session_hub.is_ready(&folder_uuid),
         ) {
             Ok(detail) => instances.push(detail),
             Err(err) => warnings.push(format!("Сборка «{file_name}» пропущена: {err}")),
@@ -604,7 +609,12 @@ pub async fn load_instance(state: &AppState, instance_id: &str) -> Result<Instan
 pub async fn get_instance(state: &AppState, instance_id: &str) -> Result<InstanceDetailDto, AppError> {
     let uuid = parse_instance_id(instance_id)?;
     let instance = read_instance_by_uuid(&state.paths, &uuid).await?;
-    detail_from_instance(&state.paths, instance, state.session_hub.is_running(&uuid))
+    detail_from_instance(
+        &state.paths,
+        instance,
+        state.session_hub.is_running(&uuid),
+        state.session_hub.is_ready(&uuid),
+    )
 }
 
 pub async fn create_instance(
@@ -736,7 +746,7 @@ async fn create_instance_inner(
     }
 
     drop(_guard);
-    let detail = detail_from_instance(&state.paths, instance, false)?;
+    let detail = detail_from_instance(&state.paths, instance, false, false)?;
     state.data_changed(entities::INSTANCES, Some(&detail.instance.id));
 
     if loader_kind != LoaderKind::Vanilla {
@@ -841,7 +851,12 @@ pub async fn update_instance(
         }
     }
 
-    let detail = detail_from_instance(&state.paths, instance, false)?;
+    let detail = detail_from_instance(
+        &state.paths,
+        instance,
+        state.session_hub.is_running(&uuid),
+        state.session_hub.is_ready(&uuid),
+    )?;
     state.data_changed(entities::INSTANCES, Some(&detail.instance.id));
     Ok(detail)
 }
@@ -971,6 +986,12 @@ mod tests {
             executable: Some("C:/Java/bin/java.exe".to_string())
         })
         .is_ok());
+        assert!(validate_java(JavaSettings {
+            mode: JavaMode::Manual,
+            major: Some(25),
+            executable: Some("C:/Java25/bin/java.exe".to_string())
+        })
+        .is_ok());
     }
 
     #[tokio::test]
@@ -1019,6 +1040,8 @@ mod tests {
         assert_eq!(ipc["memory"]["maxMb"], 4096);
         assert_eq!(ipc["jvm"]["extraArgs"], serde_json::json!([]));
         assert_eq!(ipc["quickJoin"]["port"], 25565);
+        assert_eq!(ipc["running"], false);
+        assert_eq!(ipc["gameReady"], false);
         assert!(ipc.get("minecraft_version").is_none());
         assert!(ipc["paths"]["gameDir"].is_string());
         assert!(ipc["loader"].get("resolvedVersionId").is_some());
