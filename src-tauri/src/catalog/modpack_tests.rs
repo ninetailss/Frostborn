@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 use crate::test_support::TestEnv;
 use std::io::Write;
 use uuid::Uuid;
@@ -79,7 +79,7 @@ fn parses_mrpack_plan_and_overrides_priority() {
 
     let game = root.join("game");
     fs::create_dir_all(&game).unwrap();
-    let extracted = extract_overrides_sync(&path, &game, &plan.overrides).expect("extract");
+    let extracted = extract_overrides_sync(&path, &game, &plan.overrides, &tokio_util::sync::CancellationToken::new()).expect("extract");
     assert_eq!(extracted, 2);
     assert_eq!(fs::read(game.join("config/a.toml")).unwrap(), b"new");
     assert_eq!(fs::read(game.join("config/b.toml")).unwrap(), b"b");
@@ -176,7 +176,7 @@ fn parses_curseforge_manifest_plan() {
     assert_eq!(plan.overrides.len(), 1);
     let game = root.join("game");
     fs::create_dir_all(&game).unwrap();
-    extract_overrides_sync(&path, &game, &plan.overrides).expect("extract");
+    extract_overrides_sync(&path, &game, &plan.overrides, &tokio_util::sync::CancellationToken::new()).expect("extract");
     assert_eq!(fs::read(game.join("options.txt")).unwrap(), b"lang:ru_ru");
     let _ = fs::remove_dir_all(root);
 }
@@ -237,7 +237,7 @@ async fn imports_mrpack_from_local_http_and_rolls_back_on_hash_error() {
     assert_eq!(storage.source.kind, SourceKind::Modpack);
     assert!(storage.source.details.unwrap()["filesDownloaded"].as_u64() == Some(1));
 
-    // Неверный SHA-1 → ошибка и полный rollback созданной сборки.
+    // РќРµРІРµСЂРЅС‹Р№ SHA-1 в†’ РѕС€РёР±РєР° Рё РїРѕР»РЅС‹Р№ rollback СЃРѕР·РґР°РЅРЅРѕР№ СЃР±РѕСЂРєРё.
     let bad = root.join("bad.mrpack");
     let index_bad = serde_json::json!({
         "formatVersion": 1,
@@ -257,7 +257,7 @@ async fn imports_mrpack_from_local_http_and_rolls_back_on_hash_error() {
     let after = instances::list_instances(&env.state).await.unwrap().instances.len();
     assert_eq!(after, before);
 
-    // CurseForge .zip без ключа: мягкая ошибка и сборка не создаётся.
+    // CurseForge .zip Р±РµР· РєР»СЋС‡Р°: РјСЏРіРєР°СЏ РѕС€РёР±РєР° Рё СЃР±РѕСЂРєР° РЅРµ СЃРѕР·РґР°С‘С‚СЃСЏ.
     let cf = root.join("cf.zip");
     let manifest = serde_json::json!({
         "manifestType": "minecraftModpack",
@@ -348,7 +348,7 @@ async fn downloads_catalog_modpack_version_verifies_hash_and_cleans_temp() {
         .unwrap_or_default();
     assert!(leftovers.is_empty(), "temporary modpack archive must be removed");
 
-    // Неверный SHA-1: ошибка, новая сборка не создаётся, временный архив удалён.
+    // РќРµРІРµСЂРЅС‹Р№ SHA-1: РѕС€РёР±РєР°, РЅРѕРІР°СЏ СЃР±РѕСЂРєР° РЅРµ СЃРѕР·РґР°С‘С‚СЃСЏ, РІСЂРµРјРµРЅРЅС‹Р№ Р°СЂС…РёРІ СѓРґР°Р»С‘РЅ.
     let mut bad = version.clone();
     bad.file.sha1 = Some("0".repeat(40));
     let before = instances::list_instances(&env.state).await.unwrap().instances.len();

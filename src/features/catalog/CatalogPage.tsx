@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -20,9 +20,9 @@ import {
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
-import { Badge, EmptyState, ErrorState, Skeleton } from "../../components/ui/Feedback";
+import { EmptyState, ErrorState, Skeleton } from "../../components/ui/Feedback";
 import { Input, Select } from "../../components/ui/Form";
-import { Tabs, type TabItem } from "../../components/ui/Tabs";
+import { Tabs, tabPanelProps, type TabItem } from "../../components/ui/Tabs";
 import { useToast } from "../../components/ui/Toast";
 import { useDataChanged } from "../../hooks/useDataChanged";
 import { useResource } from "../../hooks/useResource";
@@ -39,6 +39,7 @@ import { ModpackImportModal } from "./ModpackImportModal";
 import { ProjectModal, type CatalogProjectRef } from "./ProjectModal";
 
 type CatalogTab = "mods" | "modpacks" | "resourcepacks" | "shaders";
+type SourceFilter = "all" | "modrinth" | "curseforge";
 
 const PAGE_SIZE = 20;
 
@@ -62,32 +63,42 @@ const TAB_INFO: Record<
   mods: {
     contentType: "mod",
     icon: Package,
-    searchPlaceholder: "Поиск модов по названию или описанию",
+    searchPlaceholder: "Поиск модов по названию или описанию…",
     emptyTitle: "Моды не найдены",
     emptyDescription: "Измените запрос или выберите другую сборку.",
   },
   modpacks: {
     contentType: "modpack",
     icon: Layers,
-    searchPlaceholder: "Поиск модпаков",
+    searchPlaceholder: "Поиск модпаков…",
     emptyTitle: "Модпаки не найдены",
     emptyDescription: "Измените запрос или импортируйте модпак из файла.",
   },
   resourcepacks: {
     contentType: "resourcepack",
     icon: Image,
-    searchPlaceholder: "Поиск ресурспаков",
+    searchPlaceholder: "Поиск ресурспаков…",
     emptyTitle: "Ресурспаки не найдены",
     emptyDescription: "Измените запрос или выберите другую сборку.",
   },
   shaders: {
     contentType: "shader",
     icon: Sparkles,
-    searchPlaceholder: "Поиск шейдеров",
+    searchPlaceholder: "Поиск шейдеров…",
     emptyTitle: "Шейдеры не найдены",
     emptyDescription: "Измените запрос или выберите другую сборку.",
   },
 };
+
+const VALID_TABS: CatalogTab[] = ["mods", "modpacks", "resourcepacks", "shaders"];
+
+function parseTab(raw: string | null): CatalogTab {
+  return VALID_TABS.includes(raw as CatalogTab) ? (raw as CatalogTab) : "mods";
+}
+
+function parseSource(raw: string | null): SourceFilter {
+  return raw === "modrinth" || raw === "curseforge" ? raw : "all";
+}
 
 function sourceLabel(source: CatalogSource): string {
   return source === "modrinth" ? "Modrinth" : "CurseForge";
@@ -100,42 +111,39 @@ const ProjectCard = memo(function ProjectCard({
   project: CatalogProjectSummary;
   onOpen: (project: CatalogProjectSummary) => void;
 }) {
+  const categories = project.categories.slice(0, 3).join(" · ");
   return (
-    <Card className="flex flex-col p-4 transition-[border-color,transform] duration-150 ease-out hover:-translate-y-px hover:border-sky-400/30">
+    <Card className="flex flex-col p-5 transition-[border-color,transform] duration-150 ease-out hover:-translate-y-px hover:border-sky-400/30">
       <div className="flex items-start gap-3">
         <CatalogIcon iconUrl={project.iconUrl} title={project.title} size="sm" />
         <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-semibold tracking-tight text-frost-text" title={project.title}>
+          <div className="truncate text-sm font-semibold leading-5 tracking-tight text-frost-text" title={project.title}>
             {project.title}
           </div>
           <div className="mt-0.5 truncate text-xs text-frost-muted">
             {project.author ?? "Неизвестный автор"}
           </div>
         </div>
-        <Badge tone={project.source === "modrinth" ? "success" : "accent"}>
+        <span className="shrink-0 font-mono text-xs text-frost-muted" title={`Источник: ${sourceLabel(project.source)}`}>
           {sourceLabel(project.source)}
-        </Badge>
+        </span>
       </div>
 
       <p className="mt-3 line-clamp-2 min-h-[2.5rem] text-xs leading-relaxed text-frost-muted" title={project.description}>
         {project.description || "Описание не указано."}
       </p>
 
-      <div className="mt-3 flex flex-wrap gap-1.5">
-        {project.categories.slice(0, 3).map((category) => (
-          <Badge key={category} tone="neutral">
-            {category}
-          </Badge>
-        ))}
+      <div className="mt-3 truncate font-mono text-xs text-frost-muted" title={project.categories.join(", ") || undefined}>
+        {categories || "—"}
       </div>
 
-      <div className="mt-3 flex items-center gap-3 text-[11px] text-frost-muted/80">
-        <span className="inline-flex items-center gap-1">
-          <Download className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+      <div className="mt-3 flex items-center gap-4 font-mono text-xs tabular-nums text-frost-muted">
+        <span className="inline-flex items-center gap-1.5" title="Загрузок">
+          <Download className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
           {formatCompact(project.downloads)}
         </span>
-        <span className="inline-flex items-center gap-1">
-          <Users className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5" title="Подписчиков">
+          <Users className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
           {formatCompact(project.follows)}
         </span>
       </div>
@@ -149,7 +157,7 @@ const ProjectCard = memo(function ProjectCard({
 
 function CatalogCardSkeleton() {
   return (
-    <Card className="space-y-3 p-4">
+    <Card className="space-y-3 p-5">
       <div className="flex items-start gap-3">
         <Skeleton className="h-10 w-10 rounded-xl" />
         <div className="flex-1 space-y-2">
@@ -159,7 +167,7 @@ function CatalogCardSkeleton() {
       </div>
       <Skeleton className="h-3 w-full" />
       <Skeleton className="h-3 w-4/5" />
-      <Skeleton className="h-8 w-full rounded-xl" />
+      <Skeleton className="h-8 w-full rounded-lg" />
     </Card>
   );
 }
@@ -167,28 +175,59 @@ function CatalogCardSkeleton() {
 export function CatalogPage() {
   const { push } = useToast();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tabsIdBase = useId();
 
-  const [activeTab, setActiveTab] = useState<CatalogTab>("mods");
-  const [searchInput, setSearchInput] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [sourceFilter, setSourceFilter] = useState<"all" | "modrinth" | "curseforge">("all");
-  const [offset, setOffset] = useState(0);
-  const [instanceId, setInstanceId] = useState("");
-  const [instanceTouched, setInstanceTouched] = useState(false);
+  const activeTab = parseTab(searchParams.get("tab"));
+  const sourceFilter = parseSource(searchParams.get("source"));
+  const queryParam = searchParams.get("q") ?? "";
+  const rawInstanceParam = searchParams.get("instance");
+  const pageParam = Math.max(1, Number.parseInt(searchParams.get("page") ?? "1", 10) || 1);
+  const offset = (pageParam - 1) * PAGE_SIZE;
+  const contentType = TAB_INFO[activeTab].contentType;
+  const meta = TAB_INFO[activeTab];
+
+  const [searchInput, setSearchInput] = useState(queryParam);
+  const [debouncedQuery, setDebouncedQuery] = useState(queryParam);
   const [selectedProject, setSelectedProject] = useState<CatalogProjectRef | null>(null);
   const [importingPath, setImportingPath] = useState<string | null>(null);
   const [pickingImport, setPickingImport] = useState(false);
 
-  const meta = TAB_INFO[activeTab];
-  const contentType = meta.contentType;
+  const updateParams = useCallback(
+    (mutate: (next: URLSearchParams) => void) => {
+      setSearchParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          mutate(next);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
 
   const instancesResource = useResource(() => api.listInstances(), []);
   useDataChanged(["instances"], instancesResource.reload);
-  const instances = instancesResource.data?.instances ?? [];
+  const instances = useMemo(
+    () => instancesResource.data?.instances ?? [],
+    [instancesResource.data],
+  );
 
   const statusesResource = useResource<CatalogSourceStatus[]>(() => api.catalogSourcesStatus(), []);
   useDataChanged(["config"], statusesResource.reload);
+
+  // Выбранная сборка хранится в URL: `instance=<id>` — явно выбрана, `instance=none` — без привязки,
+  // параметр отсутствует — автоматически первая сборка (кроме вкладки «Модпаки»).
+  const instanceId = useMemo(() => {
+    if (activeTab === "modpacks") return "";
+    if (rawInstanceParam === "none") return "";
+    if (rawInstanceParam) {
+      const explicit = instances.find((instance) => instance.id === rawInstanceParam);
+      if (explicit) return explicit.id;
+    }
+    return instances[0]?.id ?? "";
+  }, [activeTab, rawInstanceParam, instances]);
 
   const searchResource = useResource(
     () =>
@@ -204,49 +243,58 @@ export function CatalogPage() {
   );
   useDataChanged(["config"], searchResource.reload);
 
-  const queryInstance = searchParams.get("instance") ?? "";
+  // Внешнее изменение URL (назад/вперёд, ссылка) синхронизирует поле поиска.
   useEffect(() => {
-    if (!queryInstance) return;
-    setInstanceId(queryInstance);
-    setInstanceTouched(true);
-    setActiveTab("mods");
-  }, [queryInstance]);
+    setSearchInput((current) => (current.trim() === queryParam ? current : queryParam));
+  }, [queryParam]);
 
-  useEffect(() => {
-    if (activeTab === "modpacks") return;
-    if (instances.length === 0) return;
-    if (instanceId && !instances.some((instance) => instance.id === instanceId)) {
-      setInstanceId(instances[0].id);
-      setInstanceTouched(false);
-      return;
-    }
-    if (!instanceId && !instanceTouched) {
-      setInstanceId(instances[0].id);
-    }
-  }, [instances, instanceId, instanceTouched, activeTab]);
-
-  const handleTabChange = (next: CatalogTab) => {
-    setActiveTab(next);
-    if (next === "modpacks") {
-      setInstanceId("");
-      setInstanceTouched(false);
-    } else if (!instanceId && instances.length > 0) {
-      setInstanceId(instances[0].id);
-      setInstanceTouched(false);
-    }
-  };
-
+  // Ввод в поиск дебаунсится и отражается в URL (`?q=`), страница сбрасывается.
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setDebouncedQuery(searchInput.trim());
-      setOffset(0);
+      const trimmed = searchInput.trim();
+      if (trimmed !== queryParam) {
+        updateParams((next) => {
+          if (trimmed) next.set("q", trimmed);
+          else next.delete("q");
+          next.delete("page");
+        });
+      }
+      setDebouncedQuery(trimmed);
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  }, [searchInput, queryParam, updateParams]);
 
-  useEffect(() => {
-    setOffset(0);
-  }, [activeTab, sourceFilter, instanceId]);
+  const handleTabChange = (next: CatalogTab) => {
+    updateParams((params) => {
+      if (next === "mods") params.delete("tab");
+      else params.set("tab", next);
+      params.delete("page");
+      if (next === "modpacks") params.delete("instance");
+    });
+  };
+
+  const handleSourceChange = (next: SourceFilter) => {
+    updateParams((params) => {
+      if (next === "all") params.delete("source");
+      else params.set("source", next);
+      params.delete("page");
+    });
+  };
+
+  const handleInstanceChange = (next: string) => {
+    updateParams((params) => {
+      if (!next) params.set("instance", "none");
+      else params.set("instance", next);
+      params.delete("page");
+    });
+  };
+
+  const setPage = (page: number) => {
+    updateParams((params) => {
+      if (page <= 1) params.delete("page");
+      else params.set("page", String(page));
+    });
+  };
 
   const data = searchResource.data;
   const items = data?.items ?? [];
@@ -332,14 +380,14 @@ export function CatalogPage() {
 
       {cfStatus ? (
         cfStatus.enabled ? (
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-frost-card/60 px-4 py-3 text-[13px] text-frost-muted">
-            <span className="inline-flex items-center gap-2.5">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-frost-card/60 px-4 py-3 text-sm text-frost-muted">
+            <span className="inline-flex items-center gap-2">
               <span className="h-2 w-2 shrink-0 rounded-full bg-frost-success" aria-hidden="true" />
-              <span>Modrinth и CurseForge активны.</span>
+              <span>Modrinth и CurseForge активны</span>
             </span>
             <Link
               to="/settings"
-              className="rounded-md text-xs font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+              className="rounded-md text-xs font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
             >
               Настройки
             </Link>
@@ -347,13 +395,13 @@ export function CatalogPage() {
         ) : (
           <div
             className={cn(
-              "mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-[13px] leading-relaxed text-frost-muted",
+              "mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-sm leading-relaxed text-frost-muted",
               cfStatus.reason === "CURSEFORGE_KEY_INVALID"
                 ? "border-frost-warning/25 bg-frost-warning/[0.05]"
                 : "border-sky-400/15 bg-sky-400/[0.05]",
             )}
           >
-            <span className="flex min-w-0 items-start gap-2.5">
+            <span className="flex min-w-0 items-start gap-2">
               <KeyRound
                 className={cn(
                   "mt-0.5 h-4 w-4 shrink-0",
@@ -369,7 +417,7 @@ export function CatalogPage() {
             </span>
             <Link
               to="/settings"
-              className="shrink-0 rounded-md text-xs font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+              className="shrink-0 rounded-md text-xs font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
             >
               Открыть настройки
             </Link>
@@ -378,7 +426,7 @@ export function CatalogPage() {
       ) : null}
 
       {modrinthMessage ? (
-        <div className="mb-5 flex items-start gap-2.5 rounded-2xl border border-frost-warning/25 bg-frost-warning/[0.05] px-4 py-3 text-xs leading-relaxed text-frost-warning">
+        <div className="mb-5 flex items-start gap-2 rounded-2xl border border-frost-warning/25 bg-frost-warning/[0.05] px-4 py-3 text-xs leading-relaxed text-frost-warning">
           <RefreshCw className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
           <span>{modrinthMessage}</span>
         </div>
@@ -391,13 +439,14 @@ export function CatalogPage() {
             value={activeTab}
             onChange={handleTabChange}
             ariaLabel="Типы контента каталога"
+            idBase={tabsIdBase}
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 border-b border-slate-800/60 px-5 py-3.5">
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/60 px-5 py-4">
           <div className="relative min-w-[200px] flex-1 sm:max-w-md">
             <Search
-              className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-frost-muted/70"
+              className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-frost-muted"
               strokeWidth={1.9}
               aria-hidden="true"
             />
@@ -407,15 +456,17 @@ export function CatalogPage() {
               placeholder={meta.searchPlaceholder}
               className="pl-9"
               aria-label={meta.searchPlaceholder}
+              name="catalog-search"
+              autoComplete="off"
+              spellCheck={false}
             />
           </div>
           <Select
             value={sourceFilter}
-            onChange={(event) =>
-              setSourceFilter(event.target.value as "all" | "modrinth" | "curseforge")
-            }
+            onChange={(event) => handleSourceChange(event.target.value as SourceFilter)}
             aria-label="Источник контента"
             title="Источник контента"
+            name="catalog-source"
             className="w-40 shrink-0"
           >
             <option value="all">Все источники</option>
@@ -424,29 +475,29 @@ export function CatalogPage() {
               CurseForge{cfStatus && !cfStatus.enabled ? " (нет)" : ""}
             </option>
           </Select>
-          <label className="ml-auto flex items-center gap-2 text-[11px] text-frost-muted/80">
-            <span className="hidden shrink-0 sm:inline">Сборка:</span>
+          <label className="ml-auto flex items-center gap-2 text-xs text-frost-muted">
+            <span className="hidden shrink-0 sm:inline">Сборка</span>
             <Select
               value={instanceId}
-              onChange={(event) => {
-                setInstanceId(event.target.value);
-                setInstanceTouched(true);
-              }}
+              onChange={(event) => handleInstanceChange(event.target.value)}
               aria-label="Фильтр по сборке"
               title="Необязательный фильтр по версии Minecraft и загрузчику сборки"
+              name="catalog-instance"
               className="w-40 sm:w-44"
             >
               <option value="">Без привязки</option>
               {instances.map((instance) => (
                 <option key={instance.id} value={instance.id}>
-                  {instance.name} · {instance.minecraftVersion}
+                  {instance.name === instance.minecraftVersion
+                    ? instance.name
+                    : `${instance.name} · ${instance.minecraftVersion}`}
                 </option>
               ))}
             </Select>
           </label>
         </div>
 
-        <div className="p-5 sm:p-6">
+        <div {...tabPanelProps(tabsIdBase, activeTab)} className="p-5 focus-visible:outline-none sm:p-6">
           {searchResource.error && !data ? (
             <ErrorState
               error={searchResource.error}
@@ -484,7 +535,7 @@ export function CatalogPage() {
           ) : (
             <>
               {searchResource.error ? (
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-2.5 text-xs text-frost-warning">
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-3 text-xs text-frost-warning">
                   <span>Не удалось обновить результаты: {searchResource.error.message}</span>
                   <Button variant="ghost" size="sm" onClick={searchResource.reload}>
                     Повторить
@@ -502,7 +553,7 @@ export function CatalogPage() {
               </div>
 
               <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/60 pt-4 text-xs text-frost-muted">
-                <span>
+                <span className="tabular-nums">
                   Показано {items.length} из {formatCompact(data?.total ?? items.length)}
                   {searchResource.loading ? " · обновление…" : ""}
                 </span>
@@ -512,21 +563,21 @@ export function CatalogPage() {
                     size="sm"
                     icon={ChevronLeft}
                     disabled={offset === 0 || searchResource.loading}
-                    onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}
+                    onClick={() => setPage(currentPage - 1)}
                   >
                     Назад
                   </Button>
-                  <span className="min-w-[92px] text-center">
+                  <span className="min-w-[92px] text-center tabular-nums">
                     Стр. {currentPage} из {totalPages}
                   </span>
                   <Button
                     variant="secondary"
                     size="sm"
                     disabled={offset + PAGE_SIZE >= (data?.total ?? 0) || searchResource.loading}
-                    onClick={() => setOffset((value) => value + PAGE_SIZE)}
+                    onClick={() => setPage(currentPage + 1)}
                   >
                     Вперёд
-                    <ChevronRight className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+                    <ChevronRight className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
                   </Button>
                 </div>
               </div>
@@ -535,12 +586,12 @@ export function CatalogPage() {
         </div>
       </Card>
 
-      <p className="mt-4 px-1 text-xs leading-relaxed text-frost-muted/70">
+      <p className="mt-4 px-1 text-xs leading-relaxed text-frost-muted">
         {instances.length === 0
           ? "Создайте сборку на экране «Сборки», чтобы подбирать контент под её версию Minecraft и загрузчик."
           : "Совместимость версий учитывает выбранную сборку."}{" "}
         {items.length > 0 && debouncedQuery.length > 0
-          ? `По запросу «${debouncedQuery}» найдено: ${items.length} ${pluralize(items.length, ["проект", "проекта", "проектов"])}.`
+          ? `По запросу «${debouncedQuery}» найдено: ${data?.total ?? items.length} ${pluralize(data?.total ?? items.length, ["проект", "проекта", "проектов"])}.`
           : ""}
       </p>
 
@@ -549,7 +600,7 @@ export function CatalogPage() {
         targetInstance={targetInstance}
         hasInstances={instances.length > 0}
         onClose={() => setSelectedProject(null)}
-        onInstalled={() => undefined}
+        onInstalled={() => searchResource.reload()}
         onModpackInstalled={(created) => navigate(`/instances/${created.id}`)}
       />
 

@@ -4,7 +4,7 @@ pub mod detect;
 
 use std::path::PathBuf;
 
-use crate::core::instances::{Instance, JavaMode};
+use crate::core::instances::{Instance, JavaMode, LoaderKind};
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -43,9 +43,21 @@ pub fn required_java_major(minecraft_version: &str) -> u32 {
     }
 }
 
+/// Требуемая Java с учётом загрузчика: NeoForge для Minecraft 1.20.2–1.20.4 требует Java 21,
+/// хотя сама версия игры ещё относится к эпохе Java 17.
+pub fn required_java_major_for_loader(minecraft_version: &str, loader: LoaderKind) -> u32 {
+    let base = required_java_major(minecraft_version);
+    if loader == LoaderKind::Neoforge {
+        if let Some(version) = parse_release_version(minecraft_version) {
+            if version >= (1, 20, 2) && version < (1, 20, 5) {
+                return 21;
+            }
+        }
+    }
+    base
+}
+
 /// Округляет major из version JSON (например, Java 16 для 1.17) до поддерживаемой LTS.
-/// Используется при запуске снапшотов на Этапе 3.
-#[allow(dead_code)]
 pub fn normalize_supported_major(raw: u32) -> u32 {
     if raw <= 8 {
         8
@@ -108,7 +120,13 @@ pub async fn find_runtime_for_major(
             }
         }
     };
-    let mut matching: Vec<JavaRuntime> = detect::detect_all(&state.paths)
+    // `detect_all` синхронно запускает `java -version` для найденных кандидатов —
+    // выносим в blocking-пул, чтобы не блокировать поток tokio-runtime.
+    let paths = state.paths.clone();
+    let all_runtimes = tokio::task::spawn_blocking(move || detect::detect_all(&paths))
+        .await
+        .map_err(|err| AppError::internal(format!("Ошибка поиска Java: {err}")))?;
+    let mut matching: Vec<JavaRuntime> = all_runtimes
         .into_iter()
         .filter(|runtime| runtime.major == major)
         .collect();
@@ -145,7 +163,20 @@ pub async fn ensure_runtime_for_instance(
     instance: &Instance,
     requested_task_id: Option<String>,
 ) -> Result<JavaRuntime, AppError> {
-    let major = required_java_major(&instance.minecraft_version);
+    ensure_runtime_for_resolved(state, instance, None, requested_task_id).await
+}
+
+/// Подбирает Java для запуска: приоритет — `javaVersion.majorVersion` из resolved version JSON,
+/// иначе эвристика по версии Minecraft и загрузчику.
+pub async fn ensure_runtime_for_resolved(
+    state: &AppState,
+    instance: &Instance,
+    resolved_major: Option<u32>,
+    requested_task_id: Option<String>,
+) -> Result<JavaRuntime, AppError> {
+    let major = resolved_major
+        .map(normalize_supported_major)
+        .unwrap_or_else(|| required_java_major_for_loader(&instance.minecraft_version, instance.loader.kind));
     let manual = if instance.java.mode == JavaMode::Manual {
         instance.java.executable.as_deref()
     } else {
@@ -171,6 +202,16 @@ mod tests {
         assert_eq!(required_java_major("1.20.5"), 21);
         assert_eq!(required_java_major("1.21.1"), 21);
         assert_eq!(required_java_major("24w14a"), 21);
+    }
+
+    #[test]
+    fn loader_aware_java_requirement_handles_neoforge_1202_to_1204() {
+        assert_eq!(required_java_major_for_loader("1.20.1", LoaderKind::Neoforge), 17);
+        assert_eq!(required_java_major_for_loader("1.20.2", LoaderKind::Neoforge), 21);
+        assert_eq!(required_java_major_for_loader("1.20.4", LoaderKind::Neoforge), 21);
+        assert_eq!(required_java_major_for_loader("1.20.5", LoaderKind::Neoforge), 21);
+        assert_eq!(required_java_major_for_loader("1.20.4", LoaderKind::Forge), 17);
+        assert_eq!(required_java_major_for_loader("1.21.1", LoaderKind::Fabric), 21);
     }
 
     #[test]

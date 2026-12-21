@@ -1,3 +1,4 @@
+import type { KeyboardEvent } from "react";
 import { Cpu, Gauge, MemoryStick, type LucideIcon } from "lucide-react";
 
 import { cn } from "../../lib/format";
@@ -20,7 +21,7 @@ export const JVM_PRESET_OPTIONS: JvmPresetOption[] = [
   {
     value: "standard",
     label: "Стандартные",
-    description: "Стандартные параметры Java.",
+    description: "Базовые параметры Java.",
     icon: Gauge,
   },
   {
@@ -31,7 +32,7 @@ export const JVM_PRESET_OPTIONS: JvmPresetOption[] = [
   },
   {
     value: "zgc",
-    label: "ZGC (Java 21)",
+    label: "ZGC",
     description: "Мало пауз. Только для Java 21+.",
     icon: MemoryStick,
   },
@@ -69,7 +70,7 @@ export function MemoryField({ value, onChange, disabled = false, autoHint, manua
       />
 
       {value.mode === "manual" ? (
-        <div className="rounded-xl border border-slate-800/80 bg-frost-bg/40 px-4 py-3.5">
+        <div className="rounded-xl border border-slate-800/80 bg-frost-bg/40 px-4 py-4">
           <div className="flex items-center justify-between gap-4">
             <div>
               <div className="text-sm font-medium text-frost-text">Максимум (-Xmx)</div>
@@ -77,7 +78,7 @@ export function MemoryField({ value, onChange, disabled = false, autoHint, manua
                 Минимум (-Xms): {value.minMb} МиБ
               </div>
             </div>
-            <div className="shrink-0 font-mono text-sm font-semibold text-sky-300">
+            <div className="shrink-0 font-mono text-sm font-semibold tabular-nums text-sky-300">
               {currentMax}{" "}
               <span className="text-xs font-normal text-frost-muted">МиБ</span>
             </div>
@@ -92,16 +93,16 @@ export function MemoryField({ value, onChange, disabled = false, autoHint, manua
             className="mt-3"
             aria-label="Максимальный объём памяти"
           />
-          <div className="mt-1.5 flex justify-between font-mono text-[11px] text-frost-muted/70">
+          <div className="mt-2 flex justify-between font-mono text-xs tabular-nums text-frost-muted">
             <span>{MIN_MEMORY_MB} МиБ</span>
             <span>{sliderMax} МиБ</span>
           </div>
           {manualHint ? (
-            <p className="mt-2 text-xs leading-relaxed text-frost-muted/80">{manualHint}</p>
+            <p className="mt-2 text-xs leading-relaxed text-frost-muted">{manualHint}</p>
           ) : null}
         </div>
       ) : (
-        <div className="rounded-xl border border-slate-800/70 bg-frost-bg/35 px-4 py-3 text-xs leading-relaxed text-frost-muted">
+        <div className="rounded-xl border border-slate-800/80 bg-frost-bg/40 px-4 py-3 text-xs leading-relaxed text-frost-muted">
           {autoHint ?? "Объём памяти будет подобран автоматически при запуске."}
         </div>
       )}
@@ -116,8 +117,30 @@ export interface JvmPresetFieldProps {
 }
 
 export function JvmPresetField({ value, onChange, disabled = false }: JvmPresetFieldProps) {
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = Math.max(
+      0,
+      JVM_PRESET_OPTIONS.findIndex((option) => option.value === value),
+    );
+    const delta = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+    const next = JVM_PRESET_OPTIONS[(currentIndex + delta + JVM_PRESET_OPTIONS.length) % JVM_PRESET_OPTIONS.length];
+    onChange(next.value);
+    const container = event.currentTarget;
+    window.requestAnimationFrame(() => {
+      container.querySelector<HTMLButtonElement>(`[data-value="${next.value}"]`)?.focus();
+    });
+  };
+
   return (
-    <div role="radiogroup" aria-label="Пресет JVM" className="grid gap-2.5 md:grid-cols-3">
+    <div
+      role="radiogroup"
+      aria-label="Пресет JVM"
+      onKeyDown={handleKeyDown}
+      className="grid items-stretch gap-2 md:grid-cols-3"
+    >
       {JVM_PRESET_OPTIONS.map((option) => {
         const active = option.value === value;
         const Icon = option.icon;
@@ -126,11 +149,13 @@ export function JvmPresetField({ value, onChange, disabled = false }: JvmPresetF
             key={option.value}
             type="button"
             role="radio"
+            data-value={option.value}
             aria-checked={active}
+            tabIndex={active ? 0 : -1}
             disabled={disabled}
             onClick={() => onChange(option.value)}
             className={cn(
-              "rounded-xl border px-3.5 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-50",
+              "h-full rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-50",
               active
                 ? "border-sky-400/50 bg-sky-400/[0.08]"
                 : "border-slate-800/80 bg-frost-bg/40 hover:border-slate-700 hover:bg-frost-bg/55",
@@ -142,11 +167,11 @@ export function JvmPresetField({ value, onChange, disabled = false }: JvmPresetF
                 strokeWidth={1.9}
                 aria-hidden="true"
               />
-              <span className={cn("text-sm font-medium", active ? "text-frost-text" : "text-slate-200")}>
+              <span className={cn("text-sm font-medium", active ? "text-frost-text" : "text-frost-text")}>
                 {option.label}
               </span>
             </span>
-            <span className="mt-1.5 block text-xs leading-relaxed text-frost-muted">
+            <span className="mt-1 block text-xs leading-relaxed text-frost-muted">
               {option.description}
             </span>
           </button>

@@ -100,11 +100,6 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
     setApplyTaskId(null);
   }, [instance.id]);
 
-  useEffect(() => {
-    if (!updatesResult) return;
-    setSelectedUpdates(updatesResult.updates.map((update) => update.fileName));
-  }, [updatesResult]);
-
   const counts = useMemo(() => {
     const result: Record<ModSection, number> = { mods: 0, resourcepacks: 0, shaders: 0 };
     for (const file of files) {
@@ -228,6 +223,9 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
     try {
       const result = await api.catalogCheckModUpdates(instance.id);
       setUpdatesResult(result);
+      // Выбор по умолчанию — только для свежего результата проверки; последующие изменения
+      // (применение части обновлений, удаление, переключение) не сбрасывают галочки.
+      setSelectedUpdates(result.updates.map((update) => update.fileName));
       push({
         tone: "info",
         title: "Проверка обновлений завершена",
@@ -357,7 +355,7 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
           }
         />
 
-        <div className="mt-5 flex flex-wrap items-center gap-2.5">
+        <div className="mt-5 flex flex-wrap items-center gap-2">
           <div
             role="group"
             aria-label="Категория установленных файлов"
@@ -379,9 +377,9 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                       : "border-transparent text-frost-muted hover:text-frost-text",
                   )}
                 >
-                  <Icon className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+                  <Icon className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
                   {item.label}
-                  <span className="rounded-md bg-frost-bg/60 px-1.5 text-[10px] text-frost-muted">
+                  <span className="rounded-md bg-frost-bg/60 px-1.5 text-xs text-frost-muted">
                     {counts[item.value]}
                   </span>
                 </button>
@@ -391,22 +389,25 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
 
           <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
             <Search
-              className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-frost-muted/70"
+              className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-frost-muted"
               strokeWidth={1.9}
               aria-hidden="true"
             />
             <Input
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="Поиск по имени файла, проекту или версии"
+              placeholder="Поиск по имени файла, проекту или версии…"
               className="h-9 pl-9 text-xs"
               aria-label="Поиск по установленным файлам"
+              name="mods-search"
+              autoComplete="off"
+              spellCheck={false}
             />
           </div>
 
           {files.length > 0 ? (
-            <span className="ml-auto inline-flex items-center gap-1.5 text-xs text-frost-muted/80">
-              <PackageOpen className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+            <span className="ml-auto inline-flex items-center gap-1.5 text-xs text-frost-muted">
+              <PackageOpen className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
               Показано: {filtered.length} из {counts[section]}
             </span>
           ) : null}
@@ -431,7 +432,7 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
         ) : (
           <div className="mt-4 overflow-x-auto rounded-xl border border-slate-800/70">
             <table className="w-full min-w-[820px] border-collapse text-left">
-              <thead className="bg-frost-sidebar/60 text-[11px] font-medium uppercase tracking-wider text-frost-muted">
+              <thead className="bg-frost-sidebar/60 text-xs font-medium uppercase tracking-wider text-frost-muted">
                 <tr>
                   <th scope="col" className="px-4 py-3 font-medium">Файл</th>
                   <th scope="col" className="px-4 py-3 font-medium">Размер</th>
@@ -484,7 +485,7 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                     return (
                       <tr key={rowKey} className="transition-colors hover:bg-sky-400/[0.04]">
                         <td className="px-4 py-3">
-                          <div className="flex min-w-0 items-center gap-2.5">
+                          <div className="flex min-w-0 items-center gap-2">
                             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-800/80 bg-frost-bg/50 text-sky-300">
                               {file.isDirectory ? (
                                 <FolderOpen className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
@@ -503,11 +504,11 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                                 {file.fileName}
                               </div>
                               {file.isDirectory ? (
-                                <div className="text-[11px] text-frost-muted">Папка</div>
+                                <div className="text-xs text-frost-muted">Папка</div>
                               ) : file.projectId ? (
-                                <div className="text-[11px] text-frost-muted">Из каталога</div>
+                                <div className="text-xs text-frost-muted">Из каталога</div>
                               ) : (
-                                <div className="text-[11px] text-frost-muted">Установлен вручную</div>
+                                <div className="text-xs text-frost-muted">Установлен вручную</div>
                               )}
                             </div>
                           </div>
@@ -520,9 +521,7 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                         </td>
                         <td className="px-4 py-3">
                           {file.source ? (
-                            <Badge tone={file.source === "modrinth" ? "success" : "accent"}>
-                              {sourceLabel(file.source)}
-                            </Badge>
+                            <Badge tone="neutral">{sourceLabel(file.source)}</Badge>
                           ) : (
                             <span className="text-xs text-frost-muted">Вручную</span>
                           )}
@@ -551,21 +550,24 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                                 className={cn(
                                   "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-50",
                                   file.enabled
-                                    ? "border-sky-300/70 bg-sky-400/80"
+                                    ? "border-sky-400/50 bg-frost-accent"
                                     : "border-slate-700 bg-slate-800",
                                 )}
                               >
                                 <span
+                                  aria-hidden="true"
                                   className={cn(
-                                    "inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform duration-150",
-                                    file.enabled ? "translate-x-[18px]" : "translate-x-0.5",
+                                    "inline-block h-3.5 w-3.5 rounded-full shadow-sm transition-transform duration-150",
+                                    file.enabled
+                                      ? "translate-x-[18px] bg-frost-bg"
+                                      : "translate-x-0.5 bg-slate-300",
                                   )}
                                 />
                               </button>
                               <span
                                 className={cn(
                                   "text-xs",
-                                  file.enabled ? "text-slate-200" : "text-frost-muted",
+                                  file.enabled ? "text-frost-text" : "text-frost-muted",
                                 )}
                               >
                                 {file.enabled ? "Включён" : "Отключён"}
@@ -581,7 +583,7 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                             size="iconSm"
                             aria-label={`Удалить ${file.fileName}`}
                             title="Удалить файл из сборки"
-                            disabled={actionsLocked && !rowBusy}
+                            disabled={actionsLocked}
                             onClick={() => openDelete(file)}
                           >
                             <Trash2 className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
@@ -624,7 +626,7 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                   <label
                     key={update.fileName}
                     className={cn(
-                      "flex cursor-pointer flex-wrap items-start gap-3 rounded-xl border px-3.5 py-3 transition-colors",
+                      "flex cursor-pointer flex-wrap items-start gap-3 rounded-xl border px-4 py-3 transition-colors",
                       checked
                         ? "border-sky-400/25 bg-sky-400/[0.05]"
                         : "border-slate-800/80 bg-frost-bg/30 hover:border-sky-400/20",
@@ -632,6 +634,7 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                   >
                     <input
                       type="checkbox"
+                      name="mod-update"
                       checked={checked}
                       disabled={applying}
                       onChange={() => toggleUpdateSelection(update.fileName)}
@@ -643,17 +646,15 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
                         <span className="truncate text-sm font-medium text-frost-text">
                           {update.projectTitle}
                         </span>
-                        <Badge tone={update.source === "modrinth" ? "success" : "accent"}>
-                          {sourceLabel(update.source)}
-                        </Badge>
+                        <Badge tone="neutral">{sourceLabel(update.source)}</Badge>
                         {!update.enabled ? <Badge tone="warning">Останется отключённым</Badge> : null}
                       </div>
                       <div className="mt-1 text-xs text-frost-muted">
-                        {update.currentVersion} → <span className="text-slate-200">{update.latestVersion}</span>
+                        {update.currentVersion} → <span className="text-frost-text">{update.latestVersion}</span>
                       </div>
                     </div>
                     {update.size !== null ? (
-                      <span className="shrink-0 pt-0.5 text-[11px] text-frost-muted">
+                      <span className="shrink-0 pt-0.5 text-xs text-frost-muted">
                         {formatBytes(update.size)}
                       </span>
                     ) : null}
@@ -706,7 +707,7 @@ export function ModsTab({ instance }: { instance: InstanceDetail }) {
         {deleteError ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {deleteError}
           </div>

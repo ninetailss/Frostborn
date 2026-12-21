@@ -11,47 +11,72 @@ export interface ResourceState<T> {
   setData: (data: T) => void;
 }
 
+interface ResourceSnapshot<T> {
+  key: string;
+  data: T | null;
+  loading: boolean;
+  error: AppError | null;
+}
+
+function depsKey(deps: readonly unknown[]): string {
+  try {
+    return JSON.stringify(deps);
+  } catch {
+    return deps.map(String).join("|");
+  }
+}
+
 /**
  * Загружает асинхронные данные с состояниями loading/error/data.
- * При обновлении уже загруженных данных сохраняет предыдущее значение до ответа.
+ * - При `reload()` того же ключа сохраняет предыдущие данные до ответа.
+ * - При смене ключа (вкладка, поиск, фильтр, сборка) старые данные не показываются:
+ *   до ответа или при ошибке возвращается `null`, чтобы UI не выдавал устаревший результат за новый.
  */
 export function useResource<T>(loader: () => Promise<T>, deps: readonly unknown[]): ResourceState<T> {
-  const [data, setDataState] = useState<T | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<AppError | null>(null);
+  const key = depsKey(deps);
+  const [snapshot, setSnapshot] = useState<ResourceSnapshot<T>>({
+    key,
+    data: null,
+    loading: true,
+    error: null,
+  });
   const [tick, setTick] = useState(0);
   const loaderRef = useRef(loader);
   loaderRef.current = loader;
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    setError(null);
+    setSnapshot((previous) =>
+      previous.key === key
+        ? { ...previous, loading: true, error: null }
+        : { key, data: null, loading: true, error: null },
+    );
     loaderRef
       .current()
       .then((result) => {
         if (!active) return;
-        setDataState(result);
-        setLoading(false);
+        setSnapshot({ key, data: result, loading: false, error: null });
       })
       .catch((reason: unknown) => {
         if (!active) return;
-        setError(toAppError(reason));
-        setLoading(false);
+        setSnapshot((previous) => ({
+          key,
+          data: previous.key === key ? previous.data : null,
+          loading: false,
+          error: toAppError(reason),
+        }));
       });
     return () => {
       active = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [...deps, tick]);
+  }, [key, tick]);
 
   const reload = useCallback(() => setTick((value) => value + 1), []);
-
   const setData = useCallback((next: T) => {
-    setDataState(next);
-    setError(null);
-    setLoading(false);
+    setSnapshot((previous) => ({ key: previous.key, data: next, loading: false, error: null }));
   }, []);
 
-  return { data, loading, error, reload, setData };
+  const current: ResourceSnapshot<T> =
+    snapshot.key === key ? snapshot : { key, data: null, loading: true, error: null };
+  return { data: current.data, loading: current.loading, error: current.error, reload, setData };
 }

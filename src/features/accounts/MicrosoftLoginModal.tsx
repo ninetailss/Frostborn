@@ -120,7 +120,7 @@ export function MicrosoftLoginModal({ flow, onClose, onComplete }: MicrosoftLogi
     >
       <div className="space-y-4">
         <div className="rounded-2xl border border-sky-400/25 bg-sky-400/[0.06] px-4 py-4 text-center">
-          <div className="text-[11px] font-medium uppercase tracking-[0.16em] text-frost-muted">
+          <div className="text-xs font-medium text-frost-muted">
             Код для входа
           </div>
           <div className="mt-2 flex items-center justify-center gap-3">
@@ -141,9 +141,9 @@ export function MicrosoftLoginModal({ flow, onClose, onComplete }: MicrosoftLogi
           </div>
         </div>
 
-        <ol className="space-y-2 text-[13px] leading-relaxed text-slate-200">
-          <li className="flex gap-2.5">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-slate-800/80 bg-frost-bg/50 text-[11px] font-medium text-sky-300">
+        <ol className="space-y-2 text-sm leading-relaxed text-frost-text">
+          <li className="flex gap-2">
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-slate-800/80 bg-frost-bg/50 text-xs font-medium text-sky-300">
               1
             </span>
             <span>
@@ -151,15 +151,15 @@ export function MicrosoftLoginModal({ flow, onClose, onComplete }: MicrosoftLogi
               <button
                 type="button"
                 onClick={() => openLinkSafe(flow.verificationUri)}
-                className="inline-flex items-center gap-1 rounded-md font-medium text-sky-300 underline-offset-2 transition-colors hover:text-sky-200 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                className="inline-flex items-center gap-1 rounded-md font-medium text-sky-300 underline-offset-2 transition-colors hover:text-frost-accent-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
               >
                 {flow.verificationUri.replace(/^https?:\/\//, "")}
-                <ExternalLink className="h-3 w-3" strokeWidth={2} aria-hidden="true" />
+                <ExternalLink className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
               </button>
             </span>
           </li>
-          <li className="flex gap-2.5">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-slate-800/80 bg-frost-bg/50 text-[11px] font-medium text-sky-300">
+          <li className="flex gap-2">
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-slate-800/80 bg-frost-bg/50 text-xs font-medium text-sky-300">
               2
             </span>
             <span>
@@ -167,8 +167,8 @@ export function MicrosoftLoginModal({ flow, onClose, onComplete }: MicrosoftLogi
               войдите в аккаунт Microsoft с Minecraft Java Edition.
             </span>
           </li>
-          <li className="flex gap-2.5">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-slate-800/80 bg-frost-bg/50 text-[11px] font-medium text-sky-300">
+          <li className="flex gap-2">
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-slate-800/80 bg-frost-bg/50 text-xs font-medium text-sky-300">
               3
             </span>
             <span>Вернитесь в Frostborn — вход завершится автоматически.</span>
@@ -187,13 +187,13 @@ export function MicrosoftLoginModal({ flow, onClose, onComplete }: MicrosoftLogi
         </div>
 
         {status === "polling" ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/40 px-3.5 py-3 text-xs text-frost-muted">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/40 px-4 py-3 text-xs text-frost-muted">
             <span className="inline-flex items-center gap-2">
               <Loader2 className="h-4 w-4 animate-spin text-sky-300" aria-hidden="true" />
               Ожидание подтверждения входа…
             </span>
-            <span className="inline-flex items-center gap-1.5 font-mono text-slate-300">
-              <Timer className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+            <span className="inline-flex items-center gap-1.5 font-mono text-frost-muted">
+              <Timer className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
               {formatSeconds(remaining)}
             </span>
           </div>
@@ -202,15 +202,15 @@ export function MicrosoftLoginModal({ flow, onClose, onComplete }: MicrosoftLogi
         {status === "error" && error ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {error}
           </div>
         ) : null}
 
         {flow.message ? (
-          <p className="flex items-start gap-2 text-xs leading-relaxed text-frost-muted/80">
-            <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+          <p className="flex items-start gap-2 text-xs leading-relaxed text-frost-muted">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
             <span>{flow.message}</span>
           </p>
         ) : null}

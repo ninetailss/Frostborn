@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -6,6 +7,7 @@ use uuid::Uuid;
 use crate::core::config::{
     validate_memory, validate_window, JvmPreset, MemoryDto, MemorySettings, WindowSettings,
 };
+use crate::core::progress::TaskReporter;
 use crate::core::storage;
 use crate::core::time::now_rfc3339;
 use crate::error::AppError;
@@ -334,6 +336,16 @@ pub fn validate_jvm(jvm: JvmSettings) -> Result<JvmSettings, AppError> {
         }
         let trimmed = arg.trim();
         if !trimmed.is_empty() {
+            // Classpath задаёт лаунчер: пользовательский -cp/-classpath тихо ломал бы запуск.
+            if matches!(trimmed, "-cp" | "-classpath" | "--class-path")
+                || trimmed.starts_with("-cp=")
+                || trimmed.starts_with("-classpath=")
+                || trimmed.starts_with("--class-path=")
+            {
+                return Err(AppError::invalid_input(
+                    "Аргументы -cp/-classpath задаются лаунчером автоматически и не допускаются в дополнительных JVM-аргументах.",
+                ));
+            }
             args.push(trimmed.to_string());
         }
     }
@@ -599,27 +611,32 @@ pub async fn create_instance(
     state: &AppState,
     input: CreateInstanceInput,
 ) -> Result<InstanceDetailDto, AppError> {
+    create_instance_inner(state, input, None).await
+}
+
+/// Создание сборки в рамках уже активной задачи (импорт, модпак): установка загрузчика
+/// отменяется токеном этой задачи и шлёт прогресс в неё же, отдельная задача не регистрируется.
+pub async fn create_instance_with_reporter(
+    state: &AppState,
+    input: CreateInstanceInput,
+    reporter: &Arc<TaskReporter>,
+) -> Result<InstanceDetailDto, AppError> {
+    create_instance_inner(state, input, Some(reporter)).await
+}
+
+async fn create_instance_inner(
+    state: &AppState,
+    input: CreateInstanceInput,
+    shared_reporter: Option<&Arc<TaskReporter>>,
+) -> Result<InstanceDetailDto, AppError> {
     let name = validate_instance_name(&input.name)?;
     let minecraft_version = validate_minecraft_version(&input.minecraft_version)?;
     let loader_kind = input.loader_kind.unwrap_or(LoaderKind::Vanilla);
     let loader_version = match loader_kind {
         LoaderKind::Vanilla => None,
-        _ => {
-            let version = input
-                .loader_version
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| AppError::invalid_input("Выберите версию загрузчика."))?;
-            if version.len() > 64
-                || !version
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
-            {
-                return Err(AppError::invalid_input("Некорректная версия загрузчика."));
-            }
-            Some(version.to_string())
-        }
+        _ => Some(crate::minecraft::loaders::validate_loader_version(
+            input.loader_version.as_deref().unwrap_or(""),
+        )?),
     };
 
     let _guard = state.instances_lock.lock().await;
@@ -693,7 +710,8 @@ pub async fn create_instance(
             state,
             &game_dir,
             crate::core::habits::HabitTrigger::Create,
-        )?;
+        )
+        .await?;
         storage::write_json(&staging.join("instance.json"), &instance, false).map_err(|err| {
             AppError::storage_io(
                 "Не удалось сохранить instance.json новой сборки.",
@@ -725,15 +743,29 @@ pub async fn create_instance(
         let Some(loader_version) = loader_version else {
             return Ok(detail);
         };
-        if let Err(err) = crate::minecraft::loaders::install_loader(
-            state,
-            &detail.instance.id,
-            loader_kind,
-            loader_version,
-            input.task_id,
-        )
-        .await
-        {
+        let install_result = match shared_reporter {
+            Some(reporter) => {
+                crate::minecraft::loaders::install_loader_shared(
+                    state,
+                    &detail.instance.id,
+                    loader_kind,
+                    &loader_version,
+                    reporter,
+                )
+                .await
+            }
+            None => {
+                crate::minecraft::loaders::install_loader(
+                    state,
+                    &detail.instance.id,
+                    loader_kind,
+                    loader_version,
+                    input.task_id.clone(),
+                )
+                .await
+            }
+        };
+        if let Err(err) = install_result {
             // Создание сборки атомарно: если загрузчик не установился, убираем только что созданный каталог.
             let _ = tokio::fs::remove_dir_all(&final_dir).await;
             state.data_changed(entities::INSTANCES, Some(&detail.instance.id));
@@ -840,10 +872,27 @@ pub async fn delete_instance(state: &AppState, instance_id: &str) -> Result<(), 
         ));
     }
     let remove_result = tokio::fs::remove_dir_all(&tombstone).await;
+    // Резервные копии миров принадлежат сборке — удаляем их вместе с ней.
+    let backups_dir = state.paths.backups_dir_for(&canonical)?;
+    let backups_result = if backups_dir.exists() {
+        tokio::fs::remove_dir_all(&backups_dir).await
+    } else {
+        Ok(())
+    };
+    state.data_changed(entities::BACKUPS, Some(&canonical));
     state.data_changed(entities::INSTANCES, Some(&canonical));
+    drop(_guard);
+    drop(_instance_guard);
+    state.forget_instance_lock(&uuid);
     remove_result.map_err(|err| {
         AppError::storage_io(
             "Сборка скрыта из списка, но не все файлы удалось удалить.",
+            Some(err.to_string()),
+        )
+    })?;
+    backups_result.map_err(|err| {
+        AppError::storage_io(
+            "Сборка удалена, но не удалось удалить резервные копии миров.",
             Some(err.to_string()),
         )
     })
@@ -1127,6 +1176,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_with_shared_reporter_cancels_loader_install_and_rolls_back() {
+        let env = TestEnv::new();
+        let token = env
+            .state
+            .register_task("import-task".into(), "minecraft", "Импорт сборки")
+            .expect("register");
+        env.state.cancel_task("import-task").expect("cancel");
+        let reporter = Arc::new(TaskReporter::new(
+            env.state.events.clone(),
+            "import-task".into(),
+            "minecraft",
+            "Импорт сборки",
+            token,
+        ));
+        let error = create_instance_with_reporter(
+            &env.state,
+            CreateInstanceInput {
+                name: "Imported Pack".into(),
+                minecraft_version: "1.21.1".into(),
+                loader_kind: Some(LoaderKind::Fabric),
+                loader_version: Some("0.16.9".into()),
+                task_id: None,
+            },
+            &reporter,
+        )
+        .await
+        .expect_err("cancelled import");
+        assert_eq!(error.code(), "TASK_CANCELLED");
+        // Регистрация дублирующей задачи не требовалась, а каталог сборки откатился.
+        let listed = list_instances(&env.state).await.expect("list");
+        assert!(listed.instances.is_empty());
+        env.state.finish_task("import-task");
+    }
+
+    #[tokio::test]
     async fn delete_removes_instance_and_emits_event() {
         let env = TestEnv::new();
         let created = create_instance(&env.state, create_input("Delete me", "1.21.1"))
@@ -1139,7 +1223,13 @@ mod tests {
 
         delete_instance(&env.state, &id).await.expect("delete");
         assert!(!dir.exists());
-        assert_eq!(env.events(), vec![("instances".to_string(), Some(id.clone()))]);
+        assert_eq!(
+            env.events(),
+            vec![
+                ("backups".to_string(), Some(id.clone())),
+                ("instances".to_string(), Some(id.clone())),
+            ]
+        );
         let error = get_instance(&env.state, &id).await.expect_err("gone");
         assert_eq!(error.code(), "INSTANCE_NOT_FOUND");
         let error = delete_instance(&env.state, &id).await.expect_err("gone again");

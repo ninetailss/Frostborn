@@ -5,11 +5,13 @@ use std::path::{Component, Path, PathBuf};
 
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::core::instances::Instance;
 use crate::core::progress::TaskReporter;
 use crate::error::AppError;
 use crate::minecraft::download::{download_jobs, job_is_valid, DownloadJob};
+use crate::minecraft::loaders::parse_sha1_text;
 use crate::minecraft::rules::{native_classifier_for, RuleContext};
 use crate::minecraft::version::{
     game_dir_for_instance, resolve_for_instance, VersionJson, LIBRARIES_BASE_URL,
@@ -68,6 +70,11 @@ struct AssetObject {
     hash: String,
     #[serde(default)]
     size: u64,
+}
+
+/// Принимает только корректный SHA-1 (40 hex-символов), иначе `None`.
+fn clean_sha1(value: Option<&str>) -> Option<String> {
+    parse_sha1_text(value.unwrap_or(""))
 }
 
 fn archive_error(context: &str, err: impl std::fmt::Display) -> AppError {
@@ -234,7 +241,8 @@ pub fn plan_files(
                     library_jobs.push(DownloadJob {
                         url,
                         destination: libraries_dir.join(&safe_rel),
-                        sha1: artifact.and_then(|a| a.sha1.clone()).or_else(|| library.sha1.clone()),
+                        sha1: clean_sha1(artifact.and_then(|a| a.sha1.as_deref()))
+                            .or_else(|| clean_sha1(library.sha1.as_deref())),
                         sha256: None,
                         sha512: None,
                         size: artifact.and_then(|a| a.size).or(library.size),
@@ -257,7 +265,8 @@ pub fn plan_files(
                         job: DownloadJob {
                             url,
                             destination: libraries_dir.join(&safe_rel),
-                            sha1: artifact.and_then(|a| a.sha1.clone()).or_else(|| library.sha1.clone()),
+                            sha1: clean_sha1(artifact.and_then(|a| a.sha1.as_deref()))
+                                .or_else(|| clean_sha1(library.sha1.as_deref())),
                             sha256: None,
                             sha512: None,
                             size: artifact.and_then(|a| a.size).or(library.size),
@@ -362,10 +371,79 @@ fn asset_jobs(plan: &FilePlan, index: &AssetIndex) -> Result<Vec<DownloadJob>, A
     Ok(jobs)
 }
 
+async fn fetch_sha1_sidecars(http: &reqwest::Client, urls: Vec<String>) -> Vec<Option<String>> {
+    stream::iter(urls.into_iter().map(|url| {
+        let http = http.clone();
+        async move {
+            let response = http
+                .get(format!("{url}.sha1"))
+                .timeout(std::time::Duration::from_secs(15))
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let body = response.text().await.ok()?;
+            parse_sha1_text(&body)
+        }
+    }))
+    .buffered(8)
+    .collect()
+    .await
+}
+
+/// Для библиотек без `sha1`/`size` (например, Maven-зависимости Fabric) добирает SHA-1 из
+/// `<url>.sha1`, чтобы существующие/скачанные файлы реально проверялись по хешу.
+async fn fill_missing_hashes(http: &reqwest::Client, plan: &mut FilePlan) {
+    let needs_hash = |job: &DownloadJob| {
+        job.sha1.is_none() && job.sha256.is_none() && job.sha512.is_none() && job.size.is_none()
+    };
+    let lib_indices: Vec<usize> = plan
+        .library_jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| needs_hash(job))
+        .map(|(index, _)| index)
+        .collect();
+    if !lib_indices.is_empty() {
+        let urls: Vec<String> = lib_indices
+            .iter()
+            .map(|index| plan.library_jobs[*index].url.clone())
+            .collect();
+        let resolved = fetch_sha1_sidecars(http, urls).await;
+        for (index, sha1) in lib_indices.into_iter().zip(resolved) {
+            if let Some(sha1) = sha1 {
+                plan.library_jobs[index].sha1 = Some(sha1);
+            }
+        }
+    }
+    let native_indices: Vec<usize> = plan
+        .native_jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, native)| needs_hash(&native.job))
+        .map(|(index, _)| index)
+        .collect();
+    if !native_indices.is_empty() {
+        let urls: Vec<String> = native_indices
+            .iter()
+            .map(|index| plan.native_jobs[*index].job.url.clone())
+            .collect();
+        let resolved = fetch_sha1_sidecars(http, urls).await;
+        for (index, sha1) in native_indices.into_iter().zip(resolved) {
+            if let Some(sha1) = sha1 {
+                plan.native_jobs[index].job.sha1 = Some(sha1);
+            }
+        }
+    }
+}
+
 async fn mirror_assets_if_needed(
     plan: &FilePlan,
     index: &AssetIndex,
     game_dir: &Path,
+    token: CancellationToken,
 ) -> Result<(), AppError> {
     if !index.is_virtual && !index.map_to_resources {
         return Ok(());
@@ -398,36 +476,52 @@ async fn mirror_assets_if_needed(
             Some((source, virtual_target, resources_target))
         })
         .collect();
-    tokio::task::spawn_blocking(move || -> io::Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
         use std::fs;
         for (source, virtual_target, resources_target) in entries {
+            if token.is_cancelled() {
+                return Err(AppError::coded("TASK_CANCELLED", "Операция отменена."));
+            }
             if !source.is_file() {
                 continue;
             }
             if is_virtual {
                 if let Some(parent) = virtual_target.parent() {
-                    fs::create_dir_all(parent)?;
+                    fs::create_dir_all(parent).map_err(|err| {
+                        AppError::storage_io("Не удалось скопировать legacy-ассеты.", Some(err.to_string()))
+                    })?;
                 }
-                fs::copy(&source, &virtual_target)?;
+                fs::copy(&source, &virtual_target).map_err(|err| {
+                    AppError::storage_io("Не удалось скопировать legacy-ассеты.", Some(err.to_string()))
+                })?;
             }
             if map_to_resources {
                 if let Some(parent) = resources_target.parent() {
-                    fs::create_dir_all(parent)?;
+                    fs::create_dir_all(parent).map_err(|err| {
+                        AppError::storage_io("Не удалось скопировать legacy-ассеты.", Some(err.to_string()))
+                    })?;
                 }
-                fs::copy(&source, &resources_target)?;
+                fs::copy(&source, &resources_target).map_err(|err| {
+                    AppError::storage_io("Не удалось скопировать legacy-ассеты.", Some(err.to_string()))
+                })?;
             }
         }
         Ok(())
     })
     .await
     .map_err(|err| AppError::internal(format!("Ошибка зеркалирования ассетов: {err}")))?
-    .map_err(|err| AppError::storage_io("Не удалось скопировать legacy-ассеты.", Some(err.to_string())))?;
-    Ok(())
 }
 
-fn extract_natives_sync(jobs: Vec<NativeJob>, natives_dir: &Path) -> Result<u64, AppError> {
+fn extract_natives_sync(
+    jobs: Vec<NativeJob>,
+    natives_dir: &Path,
+    token: &CancellationToken,
+) -> Result<u64, AppError> {
     use std::fs;
     use std::io::Write;
+    if token.is_cancelled() {
+        return Err(AppError::coded("TASK_CANCELLED", "Операция отменена."));
+    }
     if natives_dir.exists() {
         fs::remove_dir_all(natives_dir)
             .map_err(|err| AppError::storage_io("Не удалось очистить каталог natives.", Some(err.to_string())))?;
@@ -436,6 +530,9 @@ fn extract_natives_sync(jobs: Vec<NativeJob>, natives_dir: &Path) -> Result<u64,
         .map_err(|err| AppError::storage_io("Не удалось создать каталог natives.", Some(err.to_string())))?;
     let mut extracted = 0u64;
     for native in jobs {
+        if token.is_cancelled() {
+            return Err(AppError::coded("TASK_CANCELLED", "Операция отменена."));
+        }
         if !native.job.destination.is_file() {
             return Err(AppError::coded_details(
                 "VERSION_NOT_FOUND",
@@ -446,6 +543,9 @@ fn extract_natives_sync(jobs: Vec<NativeJob>, natives_dir: &Path) -> Result<u64,
         let file = File::open(&native.job.destination).map_err(|err| archive_error("Не удалось открыть jar нативов.", err))?;
         let mut archive = zip::ZipArchive::new(file).map_err(|err| archive_error("Повреждён jar нативов.", err))?;
         for index in 0..archive.len() {
+            if token.is_cancelled() {
+                return Err(AppError::coded("TASK_CANCELLED", "Операция отменена."));
+            }
             let mut entry = archive.by_index(index).map_err(|err| archive_error("Не удалось прочитать запись jar нативов.", err))?;
             if entry.is_dir() {
                 continue;
@@ -506,7 +606,8 @@ pub async fn ensure_files(
     let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
     let resolved = resolve_for_instance(state, instance).await?;
     let ctx = RuleContext::current(BTreeMap::new());
-    let plan = plan_files(&resolved.json, &game_dir, &ctx)?;
+    let mut plan = plan_files(&resolved.json, &game_dir, &ctx)?;
+    fill_missing_hashes(&state.http, &mut plan).await;
 
     let mut total_checked: u64 = 0;
     let mut repaired: u64 = 0;
@@ -546,12 +647,13 @@ pub async fn ensure_files(
     reporter.set_stage("extracting", Some("Распаковка нативов…"));
     let native_jobs = plan.native_jobs.clone();
     let natives_dir = game_dir.join("natives");
-    tokio::task::spawn_blocking(move || extract_natives_sync(native_jobs, &natives_dir))
+    let token = reporter.token().clone();
+    tokio::task::spawn_blocking(move || extract_natives_sync(native_jobs, &natives_dir, &token))
         .await
         .map_err(|err| AppError::internal(format!("Ошибка распаковки нативов: {err}")))??;
 
     if let Some(index) = &parsed_index {
-        mirror_assets_if_needed(&plan, index, &game_dir).await?;
+        mirror_assets_if_needed(&plan, index, &game_dir, reporter.token().clone()).await?;
     }
 
     Ok(IntegrityReport {
@@ -574,7 +676,8 @@ pub async fn verify_files(
     let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
     let resolved = resolve_for_instance(state, instance).await?;
     let ctx = RuleContext::current(BTreeMap::new());
-    let plan = plan_files(&resolved.json, &game_dir, &ctx)?;
+    let mut plan = plan_files(&resolved.json, &game_dir, &ctx)?;
+    fill_missing_hashes(&state.http, &mut plan).await;
 
     let mut repaired_pre: u64 = 0;
     let mut parsed_index: Option<AssetIndex> = None;
@@ -673,11 +776,12 @@ pub async fn verify_files(
         }
         let native_jobs = plan.native_jobs.clone();
         let natives_dir = game_dir.join("natives");
-        tokio::task::spawn_blocking(move || extract_natives_sync(native_jobs, &natives_dir))
+        let token = reporter.token().clone();
+        tokio::task::spawn_blocking(move || extract_natives_sync(native_jobs, &natives_dir, &token))
             .await
             .map_err(|err| AppError::internal(format!("Ошибка распаковки нативов: {err}")))??;
         if let Some(index) = &parsed_index {
-            mirror_assets_if_needed(&plan, index, &game_dir).await?;
+            mirror_assets_if_needed(&plan, index, &game_dir, reporter.token().clone()).await?;
         }
     }
 
@@ -783,7 +887,7 @@ mod tests {
             job: DownloadJob::new("http://example/natives.jar", jar),
             excludes: vec!["excluded".to_string(), "META-INF/".to_string()],
         }];
-        let count = extract_natives_sync(jobs, &natives_dir).expect("extract");
+        let count = extract_natives_sync(jobs, &natives_dir, &CancellationToken::new()).expect("extract");
         assert_eq!(count, 1);
         assert!(natives_dir.join("lwjgl.dll").is_file());
         assert!(!natives_dir.join("excluded.so").exists());

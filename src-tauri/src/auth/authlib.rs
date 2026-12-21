@@ -16,6 +16,7 @@ pub const AUTHLIB_GITHUB_RELEASE_URL: &str =
     "https://api.github.com/repos/yushijinhun/authlib-injector/releases/latest";
 pub const AUTHLIB_JAR_NAME: &str = "authlib-injector.jar";
 pub const AUTHLIB_META_NAME: &str = "authlib-injector.json";
+const MAX_AUTHLIB_JAR_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuthlibMetadata {
@@ -95,6 +96,13 @@ fn parse_github_release_metadata(value: &serde_json::Value) -> Result<AuthlibMet
         .filter(|v| v.starts_with("https://"))
         .ok_or_else(|| AppError::coded("DOWNLOAD_FAILED", "Не найден URL JAR-файла authlib-injector."))?
         .to_string();
+    // GitHub Releases отдаёт digest вида `sha256:<hex>`; без него fallback не пройдёт проверку.
+    let sha256 = asset
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.strip_prefix("sha256:"))
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()));
     Ok(AuthlibMetadata {
         version,
         build_number: None,
@@ -103,7 +111,7 @@ fn parse_github_release_metadata(value: &serde_json::Value) -> Result<AuthlibMet
             .and_then(|v| v.as_str())
             .map(str::to_string),
         download_url,
-        sha256: None,
+        sha256,
         source: "github.com/yushijinhun/authlib-injector".to_string(),
     })
 }
@@ -207,6 +215,7 @@ async fn download_to_file(
     })?;
     let mut hasher = Sha256::new();
     let mut stream = response.bytes_stream();
+    let mut total: u64 = 0;
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|err| {
             AppError::coded_details(
@@ -215,6 +224,13 @@ async fn download_to_file(
                 err.to_string(),
             )
         })?;
+        total = total.saturating_add(bytes.len() as u64);
+        if total > MAX_AUTHLIB_JAR_BYTES {
+            return Err(AppError::coded(
+                "DOWNLOAD_FAILED",
+                "Загрузка authlib-injector.jar превысила допустимый размер.",
+            ));
+        }
         file.write_all(&bytes).await.map_err(|err| {
             AppError::coded_details(
                 "STORAGE_IO",
@@ -260,25 +276,36 @@ async fn ensure_injector_in(state: &AppState, jar_path: &Path) -> Result<PathBuf
             err.details().unwrap_or(err.code()).to_string(),
         )
     })?;
+    // Fail-closed: без ожидаемого SHA-256 (ни primary, ни GitHub digest) JAR не принимаем.
+    let expected_sha256 = metadata.sha256.clone().ok_or_else(|| {
+        AppError::coded(
+            "DOWNLOAD_FAILED",
+            "Метаданные authlib-injector не содержат SHA-256. Загрузка остановлена для безопасности.",
+        )
+    })?;
     if let Some(parent) = jar_path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|err| {
             AppError::storage_io("Не удалось создать каталог tools.", Some(err.to_string()))
         })?;
     }
     let part_path = jar_path.with_extension(format!("jar.part-{}", Uuid::new_v4().simple()));
-    let sha256 = download_to_file(state, &metadata, &part_path).await?;
+    let sha256 = match download_to_file(state, &metadata, &part_path).await {
+        Ok(value) => value,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(err);
+        }
+    };
     let cleanup = |path: PathBuf| async move {
         let _ = tokio::fs::remove_file(path).await;
     };
-    if let Some(expected) = &metadata.sha256 {
-        if !expected.eq_ignore_ascii_case(&sha256) {
-            cleanup(part_path.clone()).await;
-            return Err(AppError::coded_details(
-                "HASH_MISMATCH",
-                "Скачанный authlib-injector.jar не прошёл проверку SHA-256.",
-                format!("ожидалось {expected}, получено {sha256}"),
-            ));
-        }
+    if !expected_sha256.eq_ignore_ascii_case(&sha256) {
+        cleanup(part_path.clone()).await;
+        return Err(AppError::coded_details(
+            "HASH_MISMATCH",
+            "Скачанный authlib-injector.jar не прошёл проверку SHA-256.",
+            format!("ожидалось {expected_sha256}, получено {sha256}"),
+        ));
     }
     let part_for_check = part_path.clone();
     let valid = tokio::task::spawn_blocking(move || is_valid_jar(&part_for_check))

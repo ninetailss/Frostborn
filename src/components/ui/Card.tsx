@@ -35,7 +35,7 @@ export function CardHeader({
   iconClassName,
 }: CardHeaderProps) {
   return (
-    <div className={cn("flex items-start gap-3.5", className)}>
+    <div className={cn("flex items-start gap-3", className)}>
       {Icon ? (
         <span
           className={cn(
@@ -47,12 +47,12 @@ export function CardHeader({
         </span>
       ) : null}
       <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2.5">
+        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
           <h2 className="text-base font-semibold leading-6 tracking-tight text-frost-text">{title}</h2>
           {action ? <div className="flex flex-wrap items-center gap-2">{action}</div> : null}
         </div>
         {description ? (
-          <p className="mt-1 text-[13px] leading-relaxed text-frost-muted">{description}</p>
+          <p className="mt-1 text-sm leading-relaxed text-frost-muted">{description}</p>
         ) : null}
       </div>
     </div>

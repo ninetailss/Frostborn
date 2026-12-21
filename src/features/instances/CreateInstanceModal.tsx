@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
   Box,
   Check,
@@ -125,6 +125,29 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
 
   const installProgress = installTaskId ? tasks[installTaskId] : undefined;
 
+  const selectLoader = (kind: LoaderKind) => {
+    setLoaderKind(kind);
+    setLoaderVersion("");
+    if (error) setError(null);
+  };
+
+  const handleLoaderKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (submitting) return;
+    if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = Math.max(
+      0,
+      LOADER_OPTIONS.findIndex((item) => item.kind === loaderKind),
+    );
+    const delta = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+    const next = LOADER_OPTIONS[(currentIndex + delta + LOADER_OPTIONS.length) % LOADER_OPTIONS.length];
+    selectLoader(next.kind);
+    const container = event.currentTarget;
+    window.requestAnimationFrame(() => {
+      container.querySelector<HTMLButtonElement>(`[data-value="${next.kind}"]`)?.focus();
+    });
+  };
+
   const handleClose = () => {
     if (!submitting) onClose();
   };
@@ -231,7 +254,7 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
         </>
       }
     >
-      <form id="create-instance-form" onSubmit={handleSubmit} className="space-y-5" noValidate>
+      <form id="create-instance-form" onSubmit={handleSubmit} className="space-y-4" noValidate>
         <Field
           label="Название сборки"
           htmlFor="create-instance-name"
@@ -239,6 +262,7 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
         >
           <Input
             id="create-instance-name"
+            name="name"
             value={name}
             onChange={(event) => {
               setName(event.target.value);
@@ -275,6 +299,7 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
             <div className="space-y-2">
               <Input
                 id="create-instance-version"
+                name="minecraft-version"
                 value={version}
                 onChange={(event) => {
                   setVersion(event.target.value);
@@ -306,6 +331,7 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
           ) : (
             <Select
               id="create-instance-version"
+              name="minecraft-version"
               value={version}
               onChange={(event) => {
                 setVersion(event.target.value);
@@ -325,20 +351,23 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
         </Field>
 
         <div>
-          <div className="mb-2 text-[13px] font-medium leading-5 text-frost-muted">Загрузчик</div>
-          <div role="radiogroup" aria-label="Загрузчик" className="space-y-2.5">
+          <div className="mb-2 text-sm font-medium leading-5 text-frost-muted">Загрузчик</div>
+          <div
+            role="radiogroup"
+            aria-label="Загрузчик"
+            onKeyDown={handleLoaderKeyDown}
+            className="space-y-2"
+          >
             <button
               type="button"
               role="radio"
+              data-value="vanilla"
               aria-checked={loaderKind === "vanilla"}
+              tabIndex={loaderKind === "vanilla" ? 0 : -1}
               disabled={submitting}
-              onClick={() => {
-                setLoaderKind("vanilla");
-                setLoaderVersion("");
-                if (error) setError(null);
-              }}
+              onClick={() => selectLoader("vanilla")}
               className={cn(
-                "flex w-full items-center gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-60",
+                "flex w-full items-center gap-3 rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-60",
                 loaderKind === "vanilla"
                   ? "border-sky-400/40 bg-sky-400/[0.07]"
                   : "border-slate-800/80 bg-frost-bg/35 hover:border-sky-400/30",
@@ -373,16 +402,14 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
                     key={item.kind}
                     type="button"
                     role="radio"
+                    data-value={item.kind}
                     aria-checked={active}
+                    tabIndex={active ? 0 : -1}
                     disabled={submitting}
                     title={item.description}
-                    onClick={() => {
-                      setLoaderKind(item.kind);
-                      setLoaderVersion("");
-                      if (error) setError(null);
-                    }}
+                    onClick={() => selectLoader(item.kind)}
                     className={cn(
-                      "flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-60",
+                      "flex items-center justify-between gap-2 rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-60",
                       active
                         ? "border-sky-400/40 bg-sky-400/[0.07] text-frost-text"
                         : "border-slate-800/80 bg-frost-bg/35 text-frost-muted hover:border-sky-400/30 hover:text-frost-text",
@@ -390,7 +417,7 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <Layers
-                        className={cn("h-3.5 w-3.5 shrink-0", active ? "text-sky-300" : "text-frost-muted")}
+                        className={cn("h-4 w-4 shrink-0", active ? "text-sky-300" : "text-frost-muted")}
                         strokeWidth={1.9}
                         aria-hidden="true"
                       />
@@ -404,7 +431,7 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
               })}
             </div>
           </div>
-          <p className="mt-2 text-xs leading-relaxed text-frost-muted/80">
+          <p className="mt-2 text-xs leading-relaxed text-frost-muted">
             {loaderKind === "vanilla"
               ? "Vanilla не требует установки загрузчика."
               : "Загрузчик установится сразу после создания сборки."}
@@ -429,7 +456,7 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
                 Загрузка версий {loaderLabel(loaderKind)}…
               </div>
             ) : loaderResource.error ? (
-              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3 py-2.5 text-xs text-frost-danger">
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3 py-3 text-xs text-frost-danger">
                 <span className="min-w-0 flex-1">{loaderResource.error.message}</span>
                 <Button
                   variant="ghost"
@@ -442,13 +469,14 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
                 </Button>
               </div>
             ) : loaderOptions.length === 0 ? (
-              <div className="rounded-xl border border-slate-800/80 bg-frost-bg/40 px-3.5 py-3 text-xs leading-relaxed text-frost-muted">
+              <div className="rounded-xl border border-slate-800/80 bg-frost-bg/40 px-4 py-3 text-xs leading-relaxed text-frost-muted">
                 Для Minecraft {version || "—"} версий {loaderLabel(loaderKind)} нет.
                 Выберите другой загрузчик или версию игры.
               </div>
             ) : (
               <Select
                 id="create-instance-loader-version"
+                name="loader-version"
                 value={loaderVersion}
                 onChange={(event) => {
                   setLoaderVersion(event.target.value);
@@ -480,13 +508,13 @@ export function CreateInstanceModal({ open, onClose, onCreated }: CreateInstance
         {error ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {error}
           </div>
         ) : null}
 
-        <p className="text-xs leading-relaxed text-frost-muted/80">
+        <p className="text-xs leading-relaxed text-frost-muted">
           Сборка получит отдельную папку и настройки запуска. Java и файлы игры подготовятся при
           первом запуске.
         </p>

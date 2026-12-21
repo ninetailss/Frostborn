@@ -20,6 +20,9 @@ interface TaskProgressContextValue {
 
 const TaskProgressContext = createContext<TaskProgressContextValue | null>(null);
 
+const FINAL_STAGES = new Set(["done", "error", "cancelled"]);
+const FINISHED_RETENTION_MS = 5000;
+
 /** Хранит последние события `task-progress` по taskId для всех экранов. */
 export function TaskProgressProvider({ children }: { children: ReactNode }) {
   const [tasks, setTasks] = useState<Record<string, TaskProgress>>({});
@@ -28,10 +31,26 @@ export function TaskProgressProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let disposed = false;
     let unlisten: UnlistenFn | undefined;
+    const cleanupTimers = new Set<number>();
+
     onTaskProgress((progress) => {
       if (disposed) return;
       setTasks((previous) => ({ ...previous, [progress.taskId]: progress }));
       setLatest(progress);
+      if (FINAL_STAGES.has(progress.stage)) {
+        // Даём UI прочитать финальный статус и убираем запись, чтобы карта не росла всю сессию.
+        const finishedId = progress.taskId;
+        const timer = window.setTimeout(() => {
+          cleanupTimers.delete(timer);
+          setTasks((previous) => {
+            if (!(finishedId in previous)) return previous;
+            const next = { ...previous };
+            delete next[finishedId];
+            return next;
+          });
+        }, FINISHED_RETENTION_MS);
+        cleanupTimers.add(timer);
+      }
     })
       .then((fn) => {
         if (disposed) fn();
@@ -41,11 +60,13 @@ export function TaskProgressProvider({ children }: { children: ReactNode }) {
     return () => {
       disposed = true;
       unlisten?.();
+      for (const timer of cleanupTimers) window.clearTimeout(timer);
     };
   }, []);
 
   const dismiss = useCallback((taskId: string) => {
     setTasks((previous) => {
+      if (!(taskId in previous)) return previous;
       const next = { ...previous };
       delete next[taskId];
       return next;
@@ -63,5 +84,5 @@ export function useTaskProgress(): TaskProgressContextValue {
 }
 
 export function isTaskActive(task: TaskProgress | undefined | null): boolean {
-  return Boolean(task && !["done", "error", "cancelled"].includes(task.stage));
+  return Boolean(task && !FINAL_STAGES.has(task.stage));
 }

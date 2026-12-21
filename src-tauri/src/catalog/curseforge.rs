@@ -323,10 +323,11 @@ pub fn parse_file(value: &Value, fallback_mod_id: Option<u64>) -> Result<Catalog
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| format!("file-{id}.jar"));
+    // Только https: plaintext-загрузка исполняемого контента недопустима.
     let download_url = value
         .get("downloadUrl")
         .and_then(|v| v.as_str())
-        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .filter(|url| url.starts_with("https://"))
         .map(str::to_string)
         .unwrap_or_else(|| cf_fallback_download_url(id, &file_name));
     let mut game_versions = Vec::new();
@@ -359,6 +360,13 @@ pub fn parse_file(value: &Value, fallback_mod_id: Option<u64>) -> Result<Catalog
             }
         }
     }
+    // Fail-closed: файл CurseForge без SHA-1 не устанавливаем.
+    let sha1 = sha1.ok_or_else(|| {
+        AppError::coded(
+            "CATALOG_INVALID_RESPONSE",
+            "CurseForge: файл не содержит SHA-1. Установка остановлена для безопасности.",
+        )
+    })?;
     let mut dependencies = Vec::new();
     if let Some(arr) = value.get("dependencies").and_then(|v| v.as_array()) {
         for dep in arr {
@@ -398,7 +406,7 @@ pub fn parse_file(value: &Value, fallback_mod_id: Option<u64>) -> Result<Catalog
         file: CatalogVersionFile {
             url: download_url,
             filename: file_name,
-            sha1,
+            sha1: Some(sha1),
             sha512: None,
             size: value.get("fileLength").and_then(|v| v.as_u64()),
         },
@@ -487,12 +495,20 @@ pub async fn search_projects(
     parse_search_response(&value, content_type)
 }
 
+/// Идентификаторы CurseForge — числовые; строка из IPC не должна попадать в URL как есть.
+fn parse_numeric_id(raw: &str, label: &str) -> Result<u64, AppError> {
+    raw.trim().parse::<u64>().map_err(|_| {
+        AppError::invalid_input(format!("Некорректный идентификатор {label} CurseForge."))
+    })
+}
+
 pub async fn get_project(
     http: &reqwest::Client,
     api_key: &str,
     project_id: &str,
     fallback_type: ContentType,
 ) -> Result<CatalogProjectDetails, AppError> {
+    let project_id = parse_numeric_id(project_id, "проекта")?;
     let value = request_json(
         http,
         api_key,
@@ -528,6 +544,7 @@ pub async fn list_files(
     if api_key.trim().is_empty() {
         return Err(key_missing_error());
     }
+    let mod_id = parse_numeric_id(mod_id, "мода")?;
     let mut url = url::Url::parse(&format!("{CF_API}/mods/{mod_id}/files"))
         .map_err(|err| AppError::internal(format!("Некорректный URL CurseForge: {err}")))?;
     {
@@ -541,8 +558,7 @@ pub async fn list_files(
         }
     }
     let value = request_json(http, api_key, url.as_str(), "список файлов проекта").await?;
-    let fallback_mod_id = mod_id.parse::<u64>().ok();
-    let mut versions = parse_files_response(&value, fallback_mod_id)?;
+    let mut versions = parse_files_response(&value, Some(mod_id))?;
     versions.retain(|version| cf_version_is_compatible(version, mc_version, loader));
     sort_versions_preferred(&mut versions);
     Ok(versions)
@@ -554,6 +570,8 @@ pub async fn get_file(
     mod_id: &str,
     file_id: &str,
 ) -> Result<CatalogVersion, AppError> {
+    let mod_id = parse_numeric_id(mod_id, "мода")?;
+    let file_id = parse_numeric_id(file_id, "файла")?;
     let value = request_json(
         http,
         api_key,
@@ -562,8 +580,7 @@ pub async fn get_file(
     )
     .await?;
     let data = value.get("data").unwrap_or(&value);
-    let fallback_mod_id = mod_id.parse::<u64>().ok();
-    parse_file(data, fallback_mod_id)
+    parse_file(data, Some(mod_id))
 }
 
 /// Утилита для тестов и отладки: соответствие «id → файл» по фикстуре.

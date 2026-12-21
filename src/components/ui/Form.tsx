@@ -1,5 +1,7 @@
 import {
+  createContext,
   forwardRef,
+  useContext,
   type InputHTMLAttributes,
   type ReactNode,
   type SelectHTMLAttributes,
@@ -10,9 +12,23 @@ import { ChevronDown } from "lucide-react";
 import { cn } from "../../lib/format";
 
 const CONTROL_BASE =
-  "w-full rounded-xl border bg-frost-bg/60 text-sm text-frost-text placeholder:text-frost-muted/45 transition-colors focus:outline-none focus:ring-2 disabled:cursor-not-allowed disabled:opacity-50";
+  "w-full rounded-xl border bg-frost-bg/60 text-sm text-frost-text placeholder:text-frost-muted/90 transition-colors focus:outline-none focus:ring-2 disabled:cursor-not-allowed disabled:opacity-50";
 const CONTROL_NORMAL = "border-slate-800/80 focus:border-sky-400/70 focus:ring-sky-400/20";
 const CONTROL_INVALID = "border-frost-danger/60 focus:border-frost-danger/70 focus:ring-frost-danger/15";
+
+interface FieldA11y {
+  describedBy?: string;
+  invalid?: boolean;
+}
+
+const FieldContext = createContext<FieldA11y>({});
+
+function mergeDescribedBy(field: string | undefined, own: unknown): string | undefined {
+  const value = [field, typeof own === "string" ? own : undefined]
+    .filter((part): part is string => Boolean(part && part.trim()))
+    .join(" ");
+  return value || undefined;
+}
 
 export interface FieldProps {
   label: ReactNode;
@@ -24,21 +40,27 @@ export interface FieldProps {
 }
 
 export function Field({ label, htmlFor, hint, error, children, className }: FieldProps) {
+  const errorId = htmlFor && error ? `${htmlFor}-error` : undefined;
+  const hintId = htmlFor && !error && hint ? `${htmlFor}-hint` : undefined;
   return (
-    <div className={cn("space-y-1.5", className)}>
+    <div className={cn("space-y-2", className)}>
       <label
         htmlFor={htmlFor}
-        className="block text-[13px] font-medium leading-5 text-frost-muted"
+        className="block text-sm font-medium leading-5 text-frost-muted"
       >
         {label}
       </label>
-      {children}
+      <FieldContext.Provider value={{ describedBy: errorId ?? hintId, invalid: Boolean(error) }}>
+        {children}
+      </FieldContext.Provider>
       {error ? (
-        <p className="text-xs leading-relaxed text-frost-danger" role="alert">
+        <p id={errorId} className="text-xs leading-relaxed text-frost-danger" role="alert">
           {error}
         </p>
       ) : hint ? (
-        <p className="text-xs leading-relaxed text-frost-muted/80">{hint}</p>
+        <p id={hintId} className="text-xs leading-relaxed text-frost-muted">
+          {hint}
+        </p>
       ) : null}
     </div>
   );
@@ -52,17 +74,20 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
   { invalid = false, className, ...rest },
   ref,
 ) {
+  const field = useContext(FieldContext);
+  const isInvalid = invalid || Boolean(field.invalid);
   return (
     <input
       ref={ref}
-      aria-invalid={invalid || undefined}
+      {...rest}
+      aria-invalid={isInvalid || undefined}
+      aria-describedby={mergeDescribedBy(field.describedBy, rest["aria-describedby"])}
       className={cn(
         CONTROL_BASE,
         "h-10 px-3",
-        invalid ? CONTROL_INVALID : CONTROL_NORMAL,
+        isInvalid ? CONTROL_INVALID : CONTROL_NORMAL,
         className,
       )}
-      {...rest}
     />
   );
 });
@@ -75,17 +100,20 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
   { invalid = false, className, ...rest },
   ref,
 ) {
+  const field = useContext(FieldContext);
+  const isInvalid = invalid || Boolean(field.invalid);
   return (
     <textarea
       ref={ref}
-      aria-invalid={invalid || undefined}
+      {...rest}
+      aria-invalid={isInvalid || undefined}
+      aria-describedby={mergeDescribedBy(field.describedBy, rest["aria-describedby"])}
       className={cn(
         CONTROL_BASE,
-        "min-h-[96px] resize-y px-3 py-2.5 font-mono text-[13px] leading-relaxed",
-        invalid ? CONTROL_INVALID : CONTROL_NORMAL,
+        "min-h-[96px] resize-y px-3 py-3 font-mono text-sm leading-relaxed",
+        isInvalid ? CONTROL_INVALID : CONTROL_NORMAL,
         className,
       )}
-      {...rest}
     />
   );
 });
@@ -98,17 +126,20 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
   { invalid = false, className, children, ...rest },
   ref,
 ) {
+  const field = useContext(FieldContext);
+  const isInvalid = invalid || Boolean(field.invalid);
   return (
     <div className={cn("relative", className)}>
       <select
         ref={ref}
-        aria-invalid={invalid || undefined}
+        {...rest}
+        aria-invalid={isInvalid || undefined}
+        aria-describedby={mergeDescribedBy(field.describedBy, rest["aria-describedby"])}
         className={cn(
           CONTROL_BASE,
           "h-10 appearance-none px-3 pr-9",
-          invalid ? CONTROL_INVALID : CONTROL_NORMAL,
+          isInvalid ? CONTROL_INVALID : CONTROL_NORMAL,
         )}
-        {...rest}
       >
         {children}
       </select>
@@ -158,7 +189,7 @@ export function Switch({ checked, onChange, label, description, disabled = false
       >
         <span
           className={cn(
-            "inline-block h-3.5 w-3.5 rounded-full shadow-sm transition-transform duration-150",
+            "inline-block h-4 w-4 rounded-full shadow-sm transition-transform duration-150",
             checked ? "translate-x-[18px] bg-frost-bg" : "translate-x-[3px] bg-slate-300",
           )}
         />

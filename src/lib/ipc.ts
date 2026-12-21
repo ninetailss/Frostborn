@@ -342,3 +342,19 @@ export function findActiveAccount(view: AccountsView | null): AccountSummary | n
   if (!view || !view.activeAccountId) return null;
   return view.accounts.find((account) => account.id === view.activeAccountId) ?? null;
 }
+
+/**
+ * Аккаунт, с которым будет запущена сборка (порядок как в backend `resolve_launch_account`):
+ * сохранённый за сборкой → глобальный активный → первый.
+ */
+export function findLaunchAccount(
+  view: AccountsView | null,
+  preferredAccountId?: string | null,
+): AccountSummary | null {
+  if (!view || view.accounts.length === 0) return null;
+  if (preferredAccountId) {
+    const preferred = view.accounts.find((account) => account.id === preferredAccountId);
+    if (preferred) return preferred;
+  }
+  return findActiveAccount(view) ?? view.accounts[0] ?? null;
+}

@@ -1,8 +1,30 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::AppError;
+
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_ARCHIVE_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+fn copy_limited<R: io::Read, W: io::Write>(
+    reader: &mut R,
+    out: &mut W,
+    total: &mut u64,
+    context: &str,
+) -> Result<(), AppError> {
+    let remaining = MAX_ARCHIVE_TOTAL_BYTES.saturating_sub(*total);
+    let mut limited = reader.take(remaining + 1);
+    let written = io::copy(&mut limited, out).map_err(|e| archive_io(context, e))?;
+    *total = total.saturating_add(written);
+    if *total > MAX_ARCHIVE_TOTAL_BYTES {
+        return Err(AppError::coded(
+            "ARCHIVE_ERROR",
+            "Архив превысил допустимый распакованный размер.",
+        ));
+    }
+    Ok(())
+}
 
 fn archive_io(context: &str, err: impl std::fmt::Display) -> AppError {
     AppError::coded_details("ARCHIVE_ERROR", context, err.to_string())
@@ -37,6 +59,13 @@ pub fn extract_zip_to(zip_path: &Path, dest: &Path) -> Result<(), AppError> {
     let file = File::open(zip_path).map_err(|e| archive_io("Не удалось открыть ZIP-архив.", e))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| archive_io("Некорректный ZIP-архив.", e))?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(AppError::coded(
+            "ARCHIVE_ERROR",
+            "ZIP-архив содержит слишком много файлов.",
+        ));
+    }
+    let mut total_bytes: u64 = 0;
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
@@ -66,7 +95,7 @@ pub fn extract_zip_to(zip_path: &Path, dest: &Path) -> Result<(), AppError> {
                 fs::create_dir_all(parent).map_err(|e| archive_io("Не удалось создать каталог.", e))?;
             }
             let mut out = File::create(&target).map_err(|e| archive_io("Не удалось создать файл.", e))?;
-            io::copy(&mut entry, &mut out).map_err(|e| archive_io("Не удалось распаковать файл.", e))?;
+            copy_limited(&mut entry, &mut out, &mut total_bytes, "Не удалось распаковать файл.")?;
         }
     }
     Ok(())
@@ -81,7 +110,16 @@ pub fn extract_tar_gz_to(tar_path: &Path, dest: &Path) -> Result<(), AppError> {
     let entries = archive
         .entries()
         .map_err(|e| archive_io("Некорректный tar.gz архив.", e))?;
+    let mut total_bytes: u64 = 0;
+    let mut entry_count: usize = 0;
     for entry in entries {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(AppError::coded(
+                "ARCHIVE_ERROR",
+                "tar.gz архив содержит слишком много файлов.",
+            ));
+        }
         let mut entry = entry.map_err(|e| archive_io("Не удалось прочитать запись tar.gz.", e))?;
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink() || entry_type.is_hard_link() {
@@ -100,7 +138,7 @@ pub fn extract_tar_gz_to(tar_path: &Path, dest: &Path) -> Result<(), AppError> {
                 fs::create_dir_all(parent).map_err(|e| archive_io("Не удалось создать каталог.", e))?;
             }
             let mut out = File::create(&target).map_err(|e| archive_io("Не удалось создать файл.", e))?;
-            io::copy(&mut entry, &mut out).map_err(|e| archive_io("Не удалось распаковать файл.", e))?;
+            copy_limited(&mut entry, &mut out, &mut total_bytes, "Не удалось распаковать файл.")?;
         }
     }
     Ok(())

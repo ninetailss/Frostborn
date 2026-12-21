@@ -59,6 +59,7 @@ pub struct ElybyFlowDto {
     pub expires_in: u64,
 }
 
+// Без `Debug`: структура хранит client_secret и PKCE verifier.
 pub struct PendingElybyFlow {
     pub csrf_state: String,
     pub verifier: String,
@@ -69,6 +70,13 @@ pub struct PendingElybyFlow {
     pub cancelled: CancellationToken,
     pub shutdown: Option<oneshot::Sender<()>>,
     pub expires_at: Instant,
+}
+
+/// Состояние loopback-listener'а: ожидаемый `state` и канал первого callback.
+#[derive(Clone)]
+struct CallbackState {
+    tx: watch::Sender<Option<ElybyCallback>>,
+    expected_state: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -264,11 +272,27 @@ async fn fetch_profile_at(
     Ok(profile)
 }
 
-/// Обработчик GET /callback: сохраняет параметры и показывает пользователю страницу завершения входа.
+fn callback_page(title: &str, text: &str) -> Html<String> {
+    Html(format!(
+        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>{title}</title></head>\
+         <body style=\"font-family: sans-serif; background:#0b0f17; color:#f8fafc; display:flex; min-height:100vh; align-items:center; justify-content:center;\">\
+         <div style=\"max-width:420px; padding:24px; text-align:center;\"><h1 style=\"font-size:20px;\">{title}</h1><p style=\"color:#94a3b8;\">{text}</p></div></body></html>"
+    ))
+}
+
+/// Обработчик GET /callback: принимает только первый запрос с ожидаемым `state`.
+/// Запросы с чужим/пустым `state` (например, с локальной веб-страницы) игнорируются
+/// и не могут подменить успешный callback ошибкой.
 async fn callback_handler(
-    AxumState(tx): AxumState<watch::Sender<Option<ElybyCallback>>>,
+    AxumState(state): AxumState<CallbackState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
+    if params.get("state").map(String::as_str) != Some(state.expected_state.as_str()) {
+        return callback_page(
+            "Вход не выполнен",
+            "Ссылка подтверждения недействительна или устарела. Вернитесь в Frostborn и повторите попытку входа.",
+        );
+    }
     let callback = ElybyCallback {
         code: params.get("code").cloned(),
         state: params.get("state").cloned(),
@@ -276,17 +300,39 @@ async fn callback_handler(
         error_description: params.get("error_description").cloned(),
     };
     let success = callback.error.is_none() && callback.code.is_some();
-    let _ = tx.send_replace(Some(callback));
-    let (title, text) = if success {
-        ("Вход выполнен", "Можно закрыть эту вкладку и вернуться в Frostborn.")
+    let _ = state.tx.send_if_modified(|current| {
+        if current.is_none() {
+            *current = Some(callback.clone());
+            true
+        } else {
+            false
+        }
+    });
+    if success {
+        callback_page("Вход выполнен", "Можно закрыть эту вкладку и вернуться в Frostborn.")
     } else {
-        ("Вход не выполнен", "Вернитесь в Frostborn и повторите попытку входа.")
+        callback_page("Вход не выполнен", "Вернитесь в Frostborn и повторите попытку входа.")
+    }
+}
+
+/// Останавливает и удаляет просроченные Ely.by-потоки (listener и секреты не висят в памяти).
+fn prune_expired_flows(state: &AppState) {
+    let now = Instant::now();
+    let expired: Vec<PendingElybyFlow> = {
+        let mut flows = state
+            .elyby_flows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys: Vec<String> = flows
+            .iter()
+            .filter(|(_, flow)| flow.expires_at <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.into_iter().filter_map(|key| flows.remove(&key)).collect()
     };
-    Html(format!(
-        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>{title}</title></head>\
-         <body style=\"font-family: sans-serif; background:#0b0f17; color:#f8fafc; display:flex; min-height:100vh; align-items:center; justify-content:center;\">\
-         <div style=\"max-width:420px; padding:24px; text-align:center;\"><h1 style=\"font-size:20px;\">{title}</h1><p style=\"color:#94a3b8;\">{text}</p></div></body></html>"
-    ))
+    for flow in expired {
+        shutdown_flow(flow);
+    }
 }
 
 pub async fn begin_elyby_login(state: &AppState) -> Result<ElybyFlowDto, AppError> {
@@ -303,6 +349,7 @@ pub async fn begin_elyby_login(state: &AppState) -> Result<ElybyFlowDto, AppErro
             "Не настроено OAuth-приложение Ely.by. Укажите client ID и client secret в «Общих настройках» → «Аккаунты».",
         ));
     }
+    prune_expired_flows(state);
     let endpoints = ElybyEndpoints::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
         AppError::coded_details(
@@ -328,7 +375,10 @@ pub async fn begin_elyby_login(state: &AppState) -> Result<ElybyFlowDto, AppErro
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let app = Router::new()
         .route("/callback", get(callback_handler))
-        .with_state(callback_tx);
+        .with_state(CallbackState {
+            tx: callback_tx,
+            expected_state: csrf_state.clone(),
+        });
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -602,9 +652,13 @@ async fn refresh_token_at(
 
 async fn refresh_elyby_account_inner(
     state: &AppState,
-    mut account: Account,
+    account: Account,
     force: bool,
 ) -> Result<Account, AppError> {
+    // Per-account мьютекс + перечитывание аккаунта под ним (защита от гонки ротации refresh_token).
+    let lock = state.account_refresh_lock(&account.id);
+    let _refresh_guard = lock.lock().await;
+    let mut account = accounts::load_account(state, &account.id).await?;
     if account.needs_reauth {
         return Err(AppError::coded(
             "AUTH_REAUTH_REQUIRED",

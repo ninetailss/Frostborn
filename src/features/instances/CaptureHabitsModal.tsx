@@ -123,14 +123,14 @@ export function CaptureHabitsModal({
           disabled={submitting}
         />
 
-        <p className="pt-1 text-xs leading-relaxed text-frost-muted/80">
+        <p className="pt-1 text-xs leading-relaxed text-frost-muted">
           Отсутствующие файлы пропускаются. Автоприменение настраивается в «Общих настройках».
         </p>
 
         {error ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {error}
           </div>

@@ -7,6 +7,7 @@ use crate::minecraft::files::{self, IntegrityReport};
 use crate::minecraft::launch::{self, LaunchStartedDto};
 use crate::minecraft::loaders::{self, LoaderVersionListDto};
 use crate::minecraft::version::{self, MinecraftVersionListDto};
+use crate::paths::parse_instance_id;
 use crate::state::AppState;
 
 #[tauri::command]
@@ -42,6 +43,9 @@ pub async fn ensure_instance_files(
     task_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<IntegrityReport, AppError> {
+    // Операционная блокировка сборки: исключает параллельные проверки/починку/запуск.
+    let uuid = parse_instance_id(&instance_id)?;
+    let _guard = state.try_lock_instance(&uuid)?;
     let instance = instances::load_instance(&state, &instance_id).await?;
     let (task_id, reporter) = begin_task(&state, task_id, "minecraft", "Подготовка файлов игры")?;
     let result = files::ensure_files(&state, &instance, &reporter).await;
@@ -66,6 +70,9 @@ pub async fn verify_instance_files(
     task_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<IntegrityReport, AppError> {
+    // Во время игры natives/библиотеки заняты процессом JVM — проверка и починка запрещены.
+    let uuid = parse_instance_id(&instance_id)?;
+    let _guard = state.try_lock_instance(&uuid)?;
     let instance = instances::load_instance(&state, &instance_id).await?;
     let label = if repair {
         "Проверка и починка файлов"

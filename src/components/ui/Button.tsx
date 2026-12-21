@@ -16,15 +16,14 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    "bg-frost-accent font-semibold text-frost-bg shadow-lg shadow-sky-500/20 hover:bg-frost-accent-hover active:bg-sky-500",
+    "bg-frost-accent font-semibold text-frost-bg shadow-lg shadow-sky-500/20 hover:bg-frost-accent-hover active:bg-frost-accent/85",
   secondary:
-    "border border-slate-800/80 bg-frost-card/80 font-medium text-frost-text hover:border-sky-400/40 hover:bg-[#1b2740]",
+    "border border-slate-800/80 bg-frost-card/80 font-medium text-frost-text hover:border-sky-400/40 hover:bg-frost-card",
   ghost: "font-medium text-frost-muted hover:bg-white/[0.04] hover:text-frost-text",
   danger:
     "border border-frost-danger/30 bg-frost-danger/5 font-medium text-frost-danger hover:border-frost-danger/50 hover:bg-frost-danger/10",
   dangerGhost: "font-medium text-frost-danger hover:bg-frost-danger/10",
-  dangerSolid:
-    "bg-frost-danger font-semibold text-frost-bg shadow-lg shadow-red-500/10 hover:bg-red-300 active:bg-red-400",
+  dangerSolid: "bg-frost-danger font-semibold text-frost-bg hover:bg-frost-danger/90 active:bg-frost-danger/80",
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
@@ -36,7 +35,7 @@ const SIZE_CLASSES: Record<ButtonSize, string> = {
 };
 
 const ICON_SIZE_CLASSES: Record<ButtonSize, string> = {
-  sm: "h-3.5 w-3.5",
+  sm: "h-4 w-4",
   md: "h-4 w-4",
   lg: "h-[18px] w-[18px]",
   icon: "h-4 w-4",
@@ -72,9 +71,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       {...rest}
     >
       {loading ? (
-        <Loader2 className={cn(iconClass, "animate-spin")} aria-hidden="true" />
+        <Loader2 className={cn(iconClass, "animate-spin")} strokeWidth={1.9} aria-hidden="true" />
       ) : Icon ? (
-        <Icon className={iconClass} strokeWidth={2} aria-hidden="true" />
+        <Icon className={iconClass} strokeWidth={1.9} aria-hidden="true" />
       ) : null}
       {children}
     </button>

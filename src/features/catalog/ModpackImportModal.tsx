@@ -110,9 +110,9 @@ export function ModpackImportModal({ filePath, onClose, onImported }: ModpackImp
       }
     >
       <div className="space-y-4">
-        <div className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-3">
+        <div className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-3">
           <div className="text-xs font-medium text-frost-muted">Файл модпака</div>
-          <div className="mt-1 break-all font-mono text-[11px] leading-relaxed text-slate-300">
+          <div className="mt-1 break-all font-mono text-xs leading-relaxed text-frost-muted">
             {filePath}
           </div>
         </div>
@@ -124,6 +124,7 @@ export function ModpackImportModal({ filePath, onClose, onImported }: ModpackImp
         >
           <Input
             id="modpack-name-override"
+            name="modpack-name"
             value={nameOverride}
             onChange={(event) => {
               setNameOverride(event.target.value);
@@ -136,12 +137,12 @@ export function ModpackImportModal({ filePath, onClose, onImported }: ModpackImp
           />
         </Field>
 
-        <div className="flex items-start gap-2.5 rounded-xl border border-sky-400/20 bg-sky-400/[0.05] px-3.5 py-3 text-xs leading-relaxed text-frost-muted">
+        <div className="flex items-start gap-2 rounded-xl border border-sky-400/20 bg-sky-400/[0.05] px-4 py-3 text-xs leading-relaxed text-frost-muted">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" strokeWidth={1.9} aria-hidden="true" />
           <span>
             Поддерживаются файлы{" "}
-            <code className="font-mono text-slate-300">.mrpack</code> (Modrinth) и{" "}
-            <code className="font-mono text-slate-300">.zip</code> (CurseForge).
+            <code className="font-mono text-frost-muted">.mrpack</code> (Modrinth) и{" "}
+            <code className="font-mono text-frost-muted">.zip</code> (CurseForge).
             {isCurseforgeZip
               ? " Для модпаков CurseForge нужен API-ключ в «Общих настройках»."
               : ""}
@@ -155,7 +156,7 @@ export function ModpackImportModal({ filePath, onClose, onImported }: ModpackImp
         {error ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {error}
           </div>

@@ -328,6 +328,7 @@ pub async fn capture_habits(
 ) -> Result<HabitSnapshotDto, AppError> {
     let uuid = parse_instance_id(instance_id)?;
     let _guard = state.try_lock_instance(&uuid)?;
+    let _habits_guard = state.habits_lock.lock().await;
     let instance = instances::load_instance(state, instance_id).await?;
     let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
     let habits_dir = state.paths.habits_dir.clone();
@@ -350,6 +351,7 @@ pub async fn capture_habits(
 }
 
 pub async fn clear_habits(state: &AppState) -> Result<(), AppError> {
+    let _habits_guard = state.habits_lock.lock().await;
     let habits_dir = state.paths.habits_dir.clone();
     tokio::task::spawn_blocking(move || {
         if habits_dir.exists() {
@@ -455,16 +457,13 @@ fn enabled_flags(config: &HabitsConfig) -> Option<HabitsConfig> {
 
 /// Автоматически применяет привычки к новой сборке (создание/импорт/модпак/P2P) до её публикации.
 /// Если снимка нет или автоприменение выключено — ничего не делает.
-pub fn apply_for_new_game_dir(
+pub async fn apply_for_new_game_dir(
     state: &AppState,
     game_dir: &Path,
     trigger: HabitTrigger,
 ) -> Result<Option<HabitApplyReport>, AppError> {
-    let config = state
-        .config
-        .try_read()
-        .map(|guard| guard.habits.clone())
-        .unwrap_or_default();
+    // Полноценный async-read: try_read при занятом локале молча пропускал автоприменение.
+    let config = state.config.read().await.habits.clone();
     let Some(flags) = enabled_flags(&config) else {
         return Ok(None);
     };
@@ -473,10 +472,15 @@ pub fn apply_for_new_game_dir(
         HabitTrigger::Import if !flags.apply_on_import => return Ok(None),
         _ => {}
     }
+    let _habits_guard = state.habits_lock.lock().await;
     if read_habit_file(&state.paths.habits_dir)?.is_none() {
         return Ok(None);
     }
-    let report = apply_sync(&state.paths.habits_dir, game_dir, &flags)?;
+    let habits_dir = state.paths.habits_dir.clone();
+    let game_dir_owned = game_dir.to_path_buf();
+    let report = tokio::task::spawn_blocking(move || apply_sync(&habits_dir, &game_dir_owned, &flags))
+        .await
+        .map_err(|err| AppError::internal(format!("Ошибка применения привычек: {err}")))??;
     Ok(Some(report))
 }
 
@@ -484,6 +488,7 @@ pub fn apply_for_new_game_dir(
 pub async fn apply_habits_manual(state: &AppState, instance_id: &str) -> Result<HabitApplyReport, AppError> {
     let uuid = parse_instance_id(instance_id)?;
     let _guard = state.try_lock_instance(&uuid)?;
+    let _habits_guard = state.habits_lock.lock().await;
     let game_dir = game_dir_for_instance(&state.paths, instance_id)?;
     let config = state.config.read().await.habits.clone();
     let habits_dir = state.paths.habits_dir.clone();

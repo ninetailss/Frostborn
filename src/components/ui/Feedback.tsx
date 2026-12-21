@@ -8,8 +8,8 @@ import { Button } from "./Button";
 export type Tone = "neutral" | "accent" | "success" | "warning" | "danger";
 
 const BADGE_TONES: Record<Tone, string> = {
-  neutral: "border-slate-700/70 bg-slate-800/40 text-slate-300",
-  accent: "border-sky-400/20 bg-sky-400/10 text-sky-300",
+  neutral: "border-slate-800/80 bg-frost-bg/40 text-frost-muted",
+  accent: "border-sky-400/25 bg-sky-400/10 text-sky-300",
   success: "border-frost-success/25 bg-frost-success/10 text-frost-success",
   warning: "border-frost-warning/25 bg-frost-warning/10 text-frost-warning",
   danger: "border-frost-danger/25 bg-frost-danger/10 text-frost-danger",
@@ -26,12 +26,12 @@ export function Badge({ tone = "neutral", icon: Icon, children, className }: Bad
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium leading-5",
+        "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium leading-5",
         BADGE_TONES[tone],
         className,
       )}
     >
-      {Icon ? <Icon className="h-3 w-3" strokeWidth={2} aria-hidden="true" /> : null}
+      {Icon ? <Icon className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" /> : null}
       {children}
     </span>
   );
@@ -128,7 +128,7 @@ export function EmptyState({ icon: Icon, title, description, action, className, 
       </span>
       <h3 className="mt-4 text-base font-semibold tracking-tight text-frost-text">{title}</h3>
       {description ? (
-        <p className="mt-1.5 max-w-lg text-sm leading-relaxed text-frost-muted">{description}</p>
+        <p className="mt-2 max-w-lg text-sm leading-relaxed text-frost-muted">{description}</p>
       ) : null}
       {action ? <div className="mt-5">{action}</div> : null}
     </div>
@@ -136,7 +136,7 @@ export function EmptyState({ icon: Icon, title, description, action, className, 
 }
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn("animate-pulse rounded-lg bg-slate-800/60", className)} aria-hidden="true" />;
+  return <div className={cn("animate-pulse rounded-lg bg-slate-800/50", className)} aria-hidden="true" />;
 }
 
 export interface ErrorStateProps {
@@ -156,7 +156,7 @@ export function ErrorState({
     <div
       role="alert"
       className={cn(
-        "flex items-start gap-3.5 rounded-2xl border border-frost-danger/25 bg-frost-danger/[0.05] px-5 py-4",
+        "flex items-start gap-3 rounded-2xl border border-frost-danger/25 bg-frost-danger/[0.05] px-5 py-4",
         className,
       )}
     >
@@ -167,11 +167,9 @@ export function ErrorState({
         <h3 className="text-sm font-semibold text-frost-text">{title}</h3>
         <p className="mt-0.5 break-words text-sm leading-relaxed text-frost-muted">{error.message}</p>
         {error.details ? (
-          <p className="mt-1 break-words font-mono text-[11px] leading-relaxed text-frost-muted/70">
-            {error.details}
-          </p>
+          <p className="mt-1 break-words font-mono text-xs leading-relaxed text-frost-muted">{error.details}</p>
         ) : null}
-        <p className="mt-1 font-mono text-[10px] uppercase tracking-wider text-frost-muted/50">{error.code}</p>
+        <p className="mt-2 font-mono text-xs text-frost-muted">{error.code}</p>
         {onRetry ? (
           <Button size="sm" variant="secondary" icon={RefreshCw} className="mt-3" onClick={onRetry}>
             Повторить

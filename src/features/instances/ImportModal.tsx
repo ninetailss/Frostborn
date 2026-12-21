@@ -32,7 +32,18 @@ export function ImportModal({ path, onClose, onImported }: ImportModalProps) {
   const [nameOverride, setNameOverride] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [taskId, setTaskId] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const cancelImport = async () => {
+    if (!taskId || cancelling) return;
+    setCancelling(true);
+    try {
+      await api.cancelTask(taskId);
+    } catch {
+      setCancelling(false);
+    }
+  };
 
   useEffect(() => {
     setNameOverride(previewResource.data?.name ?? "");
@@ -73,6 +84,7 @@ export function ImportModal({ path, onClose, onImported }: ImportModalProps) {
     } finally {
       setSubmitting(false);
       setTaskId(null);
+      setCancelling(false);
     }
   };
 
@@ -107,11 +119,11 @@ export function ImportModal({ path, onClose, onImported }: ImportModalProps) {
       }
     >
       <div className="space-y-4">
-        <div className="flex items-start gap-3 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-3">
+        <div className="flex items-start gap-3 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-3">
           <FolderInput className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" strokeWidth={1.9} aria-hidden="true" />
           <div className="min-w-0">
             <div className="text-xs font-medium text-frost-muted">Выбранная папка</div>
-            <div className="mt-0.5 break-all font-mono text-[11px] leading-relaxed text-slate-300">
+            <div className="mt-0.5 break-all font-mono text-xs leading-relaxed text-frost-muted">
               {path}
             </div>
           </div>
@@ -124,7 +136,7 @@ export function ImportModal({ path, onClose, onImported }: ImportModalProps) {
           </div>
         ) : previewResource.error && !preview ? (
           <div className="space-y-3 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-4">
-            <div className="flex items-start gap-2.5 text-sm leading-relaxed text-frost-danger">
+            <div className="flex items-start gap-2 text-sm leading-relaxed text-frost-danger">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
               <div>
                 <div className="font-medium">Не удалось распознать сборку</div>
@@ -174,12 +186,12 @@ export function ImportModal({ path, onClose, onImported }: ImportModalProps) {
               />
             </Field>
 
-            <div className="rounded-xl border border-slate-800/80 bg-frost-bg/30 p-3.5">
+            <div className="rounded-xl border border-slate-800/80 bg-frost-bg/30 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-medium text-frost-muted">
                   Пользовательский контент
                 </div>
-                <span className="text-[11px] text-frost-muted">
+                <span className="text-xs text-frost-muted">
                   файлов: {totalFiles} · {formatBytes(totalBytes)}
                 </span>
               </div>
@@ -188,7 +200,7 @@ export function ImportModal({ path, onClose, onImported }: ImportModalProps) {
                   Пользовательский контент не найден — сборка будет импортирована с чистыми папками.
                 </p>
               ) : (
-                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                <div className="mt-2 flex flex-wrap gap-1.5">
                   {categories.map((category) => (
                     <Badge key={category.key} tone="neutral">
                       {category.label}: {category.files} · {formatBytes(category.bytes)}
@@ -202,11 +214,11 @@ export function ImportModal({ path, onClose, onImported }: ImportModalProps) {
                   ) : null}
                 </div>
               )}
-              <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-frost-muted/80">
+              <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-frost-muted">
                 <span>Файлы игры, логи и данные аккаунта не копируются.</span>
                 {preview.memoryMaxMb !== null ? (
                   <span>
-                    Память: <span className="text-slate-300">{preview.memoryMaxMb} МиБ</span>
+                    Память: <span className="text-frost-muted">{preview.memoryMaxMb} МиБ</span>
                   </span>
                 ) : (
                   <span>Память: по умолчанию</span>
@@ -215,12 +227,12 @@ export function ImportModal({ path, onClose, onImported }: ImportModalProps) {
             </div>
 
             {preview.warnings.length > 0 ? (
-              <div className="rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3">
+              <div className="rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-3">
                 <div className="flex items-start gap-2 text-xs font-medium text-frost-warning">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
                   Предупреждения
                 </div>
-                <ul className="mt-1.5 list-inside list-disc space-y-1 text-xs leading-relaxed text-frost-warning/90">
+                <ul className="mt-2 list-inside list-disc space-y-1 text-xs leading-relaxed text-frost-warning/90">
                   {preview.warnings.map((warning, index) => (
                     <li key={`${index}-${warning}`}>{warning}</li>
                   ))}
@@ -228,19 +240,21 @@ export function ImportModal({ path, onClose, onImported }: ImportModalProps) {
               </div>
             ) : null}
 
-            <p className="flex items-start gap-2 text-xs leading-relaxed text-frost-muted/80">
-              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-frost-success" strokeWidth={1.9} aria-hidden="true" />
+            <p className="flex items-start gap-2 text-xs leading-relaxed text-frost-muted">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-frost-success" strokeWidth={1.9} aria-hidden="true" />
               <span>Загрузчик и файлы игры установятся автоматически.</span>
             </p>
           </>
         ) : null}
 
-        {progress && submitting ? <TaskProgressView task={progress} /> : null}
+        {progress && submitting ? (
+          <TaskProgressView task={progress} onCancel={cancelImport} cancelling={cancelling} />
+        ) : null}
 
         {error ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {error}
           </div>

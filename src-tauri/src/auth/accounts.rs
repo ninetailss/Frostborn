@@ -223,6 +223,8 @@ pub struct LaunchAccount {
     pub uuid_hex: String,
     pub access_token: String,
     pub user_type: String,
+    /// XUID Xbox Live для `${auth_xuid}` (пустая строка для оффлайн/Ely.by).
+    pub xuid: String,
     pub authlib_agent: Option<std::path::PathBuf>,
 }
 
@@ -254,6 +256,7 @@ pub async fn resolve_launch_account(
             uuid_hex: account.uuid.replace('-', ""),
             access_token: "0".to_string(),
             user_type: "legacy".to_string(),
+            xuid: String::new(),
             authlib_agent: None,
         }),
         AccountType::Microsoft => {
@@ -268,6 +271,7 @@ pub async fn resolve_launch_account(
                 uuid_hex: account.uuid.replace('-', ""),
                 access_token: tokens.minecraft_access_token,
                 user_type: "msa".to_string(),
+                xuid: tokens.xuid.clone().unwrap_or_default(),
                 authlib_agent: None,
             })
         }
@@ -284,6 +288,7 @@ pub async fn resolve_launch_account(
                 uuid_hex: account.uuid.replace('-', ""),
                 access_token: tokens.minecraft_access_token,
                 user_type: "mojang".to_string(),
+                xuid: String::new(),
                 authlib_agent: Some(jar),
             })
         }

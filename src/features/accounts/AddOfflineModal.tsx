@@ -101,6 +101,7 @@ export function AddOfflineModal({ open, onClose, onAdded }: AddOfflineModalProps
         >
           <Input
             id="offline-account-nick"
+            name="offline-nick"
             value={nick}
             onChange={(event) => {
               setNick(event.target.value);
@@ -110,6 +111,7 @@ export function AddOfflineModal({ open, onClose, onAdded }: AddOfflineModalProps
             maxLength={16}
             autoFocus
             autoComplete="off"
+            autoCapitalize="off"
             spellCheck={false}
             disabled={submitting}
             invalid={Boolean(error) || (trimmed.length > 0 && Boolean(nickError))}
@@ -119,7 +121,7 @@ export function AddOfflineModal({ open, onClose, onAdded }: AddOfflineModalProps
         {error ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {error}
           </div>

@@ -482,14 +482,45 @@ fn merge_arguments(
     }
 }
 
+/// Ключ библиотеки без версии: `group:artifact[:classifier][@ext]` — для дедупликации при слиянии.
+fn library_dedupe_key(name: &str) -> Option<String> {
+    let (coords, ext) = match name.split_once('@') {
+        Some((coords, ext)) if !ext.is_empty() => (coords, ext),
+        _ => (name, "jar"),
+    };
+    let parts: Vec<&str> = coords.split(':').collect();
+    if parts.len() < 3 || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    match parts.get(3) {
+        Some(classifier) => Some(format!("{}:{}:{}@{}", parts[0], parts[1], classifier, ext)),
+        None => Some(format!("{}:{}@{}", parts[0], parts[1], ext)),
+    }
+}
+
 /// Сливает дочерний профиль (Fabric/Quilt/Forge/NeoForge) с Vanilla-родителем.
+/// Библиотеки дочернего профиля переопределяют одноимённые из vanilla (приоритет у лоадера).
 pub fn merge_versions(
     parent: &VersionJson,
     child: &VersionJson,
     resolved_id: &str,
     vanilla_jar_id: &str,
 ) -> VersionJson {
-    let mut libraries = parent.libraries.clone();
+    let overridden: std::collections::HashSet<String> = child
+        .libraries
+        .iter()
+        .filter_map(|library| library_dedupe_key(&library.name))
+        .collect();
+    let mut libraries: Vec<Library> = parent
+        .libraries
+        .iter()
+        .filter(|library| {
+            library_dedupe_key(&library.name)
+                .map(|key| !overridden.contains(&key))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
     libraries.extend(child.libraries.clone());
     let mut json = parent.clone();
     json.id = resolved_id.to_string();
@@ -575,6 +606,34 @@ mod tests {
         assert_eq!(args.game.expect("game").len(), 3);
         assert_eq!(merged.asset_index.expect("asset index").id, "17");
         assert_eq!(merged.downloads.expect("downloads").client.expect("client").size, Some(20));
+    }
+
+    #[test]
+    fn merge_prefers_child_library_version() {
+        let mut parent = sample_parent();
+        parent.libraries.push(
+            serde_json::from_value(serde_json::json!({ "name": "org.ow2.asm:asm:9.6" }))
+                .expect("parent asm"),
+        );
+        let child: VersionJson = serde_json::from_value(serde_json::json!({
+            "id": "fabric-loader-0.16.5-1.21.1",
+            "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+            "libraries": [
+                { "name": "org.ow2.asm:asm:9.7.1", "url": "https://maven.fabricmc.net/" },
+                { "name": "org.ow2.asm:asm-tree:9.7.1", "url": "https://maven.fabricmc.net/" }
+            ]
+        }))
+        .expect("child json");
+        let merged = merge_versions(&parent, &child, "fabric-1.21.1-0.16.5", "1.21.1");
+        let asm_versions: Vec<&str> = merged
+            .libraries
+            .iter()
+            .filter(|library| library.name.starts_with("org.ow2.asm:asm:"))
+            .map(|library| library.name.as_str())
+            .collect();
+        assert_eq!(asm_versions, vec!["org.ow2.asm:asm:9.7.1"]);
+        assert!(merged.libraries.iter().any(|l| l.name == "com.example:parent:1.0"));
+        assert!(merged.libraries.iter().any(|l| l.name == "org.ow2.asm:asm-tree:9.7.1"));
     }
 
     #[test]

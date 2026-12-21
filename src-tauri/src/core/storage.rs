@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -12,6 +12,20 @@ pub enum StorageError {
     Io(#[from] io::Error),
     #[error("ошибка формата JSON: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// Символическая ссылка или reparse point (включая junction/точки монтирования Windows).
+/// `Metadata::file_type().is_symlink()` на Windows не покрывает junction, поэтому проверяем атрибут.
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, StorageError> {
@@ -40,7 +54,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
     let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", Uuid::new_v4().simple()));
 
     let result = (|| -> io::Result<()> {
-        fs::write(&tmp, bytes)?;
+        {
+            // Пишем и принудительно сбрасываем данные на диск до rename: после сбоя питания
+            // на месте итогового файла не окажется пустой/частично записанный JSON.
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
         #[cfg(unix)]
         if private {
             use std::os::unix::fs::PermissionsExt;

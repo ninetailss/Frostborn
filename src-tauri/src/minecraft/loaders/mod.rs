@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::core::instances::{self, Instance, InstanceDetailDto, LoaderInfo, LoaderKind};
 use crate::core::progress::{begin_task, TaskReporter};
@@ -48,6 +49,68 @@ pub fn loader_label(kind: LoaderKind) -> &'static str {
         LoaderKind::Forge => "Forge",
         LoaderKind::Neoforge => "NeoForge",
     }
+}
+
+/// Проверяет версию загрузчика до подстановки в URL и файлы метаданных.
+pub fn validate_loader_version(raw: &str) -> Result<String, AppError> {
+    let version = raw.trim();
+    if version.is_empty() {
+        return Err(AppError::invalid_input("Не указана версия загрузчика."));
+    }
+    if version.len() > 64
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+    {
+        return Err(AppError::invalid_input("Некорректная версия загрузчика."));
+    }
+    Ok(version.to_string())
+}
+
+/// Разбирает тело `.sha1`-файла Maven: первый токен из 40 hex-символов.
+pub fn parse_sha1_text(body: &str) -> Option<String> {
+    let token = body.split_whitespace().next()?;
+    if token.len() == 40 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Загружает SHA-1 артефакта из `<url>.sha1` или заголовка `X-Checksum-Sha1`.
+async fn fetch_sha1_checksum(
+    http: &reqwest::Client,
+    artifact_url: &str,
+    label: &str,
+) -> Result<String, AppError> {
+    let sha_url = format!("{artifact_url}.sha1");
+    if let Ok(response) = http.get(&sha_url).send().await {
+        if response.status().is_success() {
+            if let Ok(body) = response.text().await {
+                if let Some(sha1) = parse_sha1_text(&body) {
+                    return Ok(sha1);
+                }
+            }
+        }
+    }
+    if let Ok(response) = http.head(artifact_url).send().await {
+        if response.status().is_success() {
+            if let Some(value) = response
+                .headers()
+                .get("x-checksum-sha1")
+                .and_then(|value| value.to_str().ok())
+            {
+                if let Some(sha1) = parse_sha1_text(value) {
+                    return Ok(sha1);
+                }
+            }
+        }
+    }
+    Err(AppError::coded_details(
+        "LOADER_INSTALL_FAILED",
+        format!("Не удалось получить контрольную сумму инсталлятора {label}. Установка остановлена для безопасности."),
+        sha_url,
+    ))
 }
 
 pub fn resolved_version_id(kind: LoaderKind, mc_version: &str, loader_version: &str) -> String {
@@ -188,11 +251,13 @@ fn installer_log_tail(log: &str) -> String {
 }
 
 /// Запускает `java -jar installer.jar --installClient <game_dir>` с фиктивным launcher_profiles.json.
+/// Отмена задачи завершает процесс инсталлятора (`kill_on_drop`).
 pub async fn run_installer_jar(
     java_executable: &str,
     installer_jar: &Path,
     game_dir: &Path,
     label: &str,
+    token: &CancellationToken,
 ) -> Result<(), AppError> {
     ensure_fake_launcher_profiles(game_dir)?;
     let mut command = Command::new(java_executable);
@@ -210,21 +275,27 @@ pub async fn run_installer_jar(
     {
         command.creation_flags(0x0800_0000);
     }
-    let output = tokio::time::timeout(Duration::from_secs(600), command.output())
-        .await
-        .map_err(|_| {
-            AppError::coded(
-                "LOADER_INSTALL_FAILED",
-                format!("Инсталлятор {label} не завершился за 10 минут."),
-            )
-        })?
-        .map_err(|err| {
-            AppError::coded_details(
-                "LOADER_INSTALL_FAILED",
-                format!("Не удалось запустить инсталлятор {label}."),
-                err.to_string(),
-            )
-        })?;
+    let output = tokio::select! {
+        _ = token.cancelled() => {
+            return Err(AppError::coded("TASK_CANCELLED", "Операция отменена."));
+        }
+        result = tokio::time::timeout(Duration::from_secs(600), command.output()) => {
+            result
+                .map_err(|_| {
+                    AppError::coded(
+                        "LOADER_INSTALL_FAILED",
+                        format!("Инсталлятор {label} не завершился за 10 минут."),
+                    )
+                })?
+                .map_err(|err| {
+                    AppError::coded_details(
+                        "LOADER_INSTALL_FAILED",
+                        format!("Не удалось запустить инсталлятор {label}."),
+                        err.to_string(),
+                    )
+                })?
+        }
+    };
     if !output.status.success() {
         let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
         log.push('\n');
@@ -244,6 +315,7 @@ pub async fn run_installer_jar(
 async fn install_via_installer(
     state: &AppState,
     game_dir: &Path,
+    kind: LoaderKind,
     mc_version: &str,
     loader_version: &str,
     installer_url: &str,
@@ -251,7 +323,7 @@ async fn install_via_installer(
     resolved_id: &str,
     reporter: &Arc<TaskReporter>,
 ) -> Result<VersionJson, AppError> {
-    let required_major = java::required_java_major(mc_version);
+    let required_major = java::required_java_major_for_loader(mc_version, kind);
     reporter.set_stage("preparing", Some(&format!("Подбор Java {required_major} для инсталлятора {label}…")));
     let runtime = java::ensure_runtime_for_major(state, required_major, None, None).await?;
 
@@ -269,11 +341,13 @@ async fn install_via_installer(
     ));
     let _ = tokio::fs::remove_file(&installer_path).await;
 
+    reporter.check_cancelled()?;
+    let installer_sha1 = fetch_sha1_checksum(&state.http, installer_url, label).await?;
     let before = version_dir_names(game_dir);
     let job = DownloadJob {
         url: installer_url.to_string(),
         destination: installer_path.clone(),
-        sha1: None,
+        sha1: Some(installer_sha1),
         sha256: None,
         sha512: None,
         size: None,
@@ -282,7 +356,14 @@ async fn install_via_installer(
     download_jobs(&state.http, reporter, vec![job], 1).await?;
 
     reporter.set_stage("installing", Some(&format!("Инсталлятор {label} {loader_version}…")));
-    let run_result = run_installer_jar(&runtime.executable, &installer_path, game_dir, label).await;
+    let run_result = run_installer_jar(
+        &runtime.executable,
+        &installer_path,
+        game_dir,
+        label,
+        reporter.token(),
+    )
+    .await;
     let _ = tokio::fs::remove_file(&installer_path).await;
     run_result?;
 
@@ -312,10 +393,10 @@ async fn install_and_merge(
     if kind == LoaderKind::Vanilla {
         return Err(AppError::invalid_input("Vanilla не требует установки загрузчика."));
     }
-    let version = version.trim();
-    if version.is_empty() {
-        return Err(AppError::invalid_input("Не указана версия загрузчика."));
-    }
+    // Отмена задачи должна срабатывать до сетевых запросов (получение Vanilla-профиля и т.д.).
+    reporter.check_cancelled()?;
+    let version = validate_loader_version(version)?;
+    let version = version.as_str();
     let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
     let mc_version = instance.minecraft_version.clone();
     reporter.set_stage(
@@ -330,11 +411,11 @@ async fn install_and_merge(
         LoaderKind::Quilt => quilt::fetch_profile(state, &mc_version, version).await?,
         LoaderKind::Forge => {
             let url = forge::installer_url(&mc_version, version);
-            install_via_installer(state, &game_dir, &mc_version, version, &url, "Forge", &resolved_id, reporter).await?
+            install_via_installer(state, &game_dir, kind, &mc_version, version, &url, "Forge", &resolved_id, reporter).await?
         }
         LoaderKind::Neoforge => {
             let url = neoforge::installer_url(&mc_version, version);
-            install_via_installer(state, &game_dir, &mc_version, version, &url, "NeoForge", &resolved_id, reporter).await?
+            install_via_installer(state, &game_dir, kind, &mc_version, version, &url, "NeoForge", &resolved_id, reporter).await?
         }
         LoaderKind::Vanilla => unreachable!(),
     };
@@ -365,10 +446,10 @@ async fn persist_loader_metadata(
     version: &str,
     resolved_id: &str,
 ) -> Result<Instance, AppError> {
+    // Сборки хранятся в читаемых папках `instances/<Имя> (<id>)`, путь ищем через AppPaths.
     let path = state
         .paths
-        .instances_dir
-        .join(uuid.to_string())
+        .instance_dir(&uuid.to_string())?
         .join("instance.json");
     let bytes = tokio::fs::read(&path).await.map_err(|err| {
         AppError::storage_io("Не удалось прочитать instance.json сборки.", Some(err.to_string()))
@@ -390,6 +471,24 @@ async fn persist_loader_metadata(
     Ok(instance)
 }
 
+/// Устанавливает загрузчик и сохраняет метаданные, используя уже удерживаемую блокировку сборки
+/// и текущую задачу (без регистрации новой задачи).
+pub(crate) async fn install_loader_into_instance(
+    state: &AppState,
+    instance: &Instance,
+    kind: LoaderKind,
+    loader_version: &str,
+    reporter: &Arc<TaskReporter>,
+) -> Result<Instance, AppError> {
+    if kind == LoaderKind::Vanilla {
+        return Err(AppError::invalid_input("Vanilla не требует установки загрузчика."));
+    }
+    let version = validate_loader_version(loader_version)?;
+    let (resolved_id, _) = install_and_merge(state, instance, kind, &version, reporter).await?;
+    let uuid = parse_instance_id(&instance.id)?;
+    persist_loader_metadata(state, &uuid, kind, &version, &resolved_id).await
+}
+
 /// Устанавливает загрузчик в сборку, сливает профиль с Vanilla и сохраняет resolved version JSON.
 pub async fn install_loader(
     state: &AppState,
@@ -402,26 +501,17 @@ pub async fn install_loader(
         return Err(AppError::invalid_input("Vanilla не требует установки загрузчика."));
     }
     let uuid = parse_instance_id(instance_id)?;
+    let version = validate_loader_version(&loader_version)?;
     let _guard = state.try_lock_instance(&uuid)?;
     let instance = instances::load_instance(state, instance_id).await?;
-    let version = loader_version.trim().to_string();
-    if version.is_empty() {
-        return Err(AppError::invalid_input("Не указана версия загрузчика."));
-    }
     let label = format!("Установка {} {version}", loader_label(kind));
     let (task_id, reporter) = begin_task(state, task_id, "loader", &label)?;
-    let result = install_and_merge(state, &instance, kind, &version, &reporter).await;
+    let result = install_loader_into_instance(state, &instance, kind, &version, &reporter).await;
     let outcome = match result {
-        Ok((resolved_id, _)) => match persist_loader_metadata(state, &uuid, kind, &version, &resolved_id).await {
-            Ok(_) => {
-                reporter.finish_ok(Some("Загрузчик установлен."));
-                instances::get_instance(state, instance_id).await
-            }
-            Err(err) => {
-                reporter.finish_error(&err.to_string());
-                Err(err)
-            }
-        },
+        Ok(_) => {
+            reporter.finish_ok(Some("Загрузчик установлен."));
+            instances::get_instance(state, instance_id).await
+        }
         Err(err) => {
             if err.code() == "TASK_CANCELLED" {
                 reporter.finish_cancelled();
@@ -433,6 +523,26 @@ pub async fn install_loader(
     };
     state.finish_task(&task_id);
     outcome
+}
+
+/// Устанавливает загрузчик в рамках уже зарегистрированной задачи (импорт, модпак):
+/// новая задача не создаётся, прогресс и отмена идут через переданный `reporter`.
+pub(crate) async fn install_loader_shared(
+    state: &AppState,
+    instance_id: &str,
+    kind: LoaderKind,
+    loader_version: &str,
+    reporter: &Arc<TaskReporter>,
+) -> Result<InstanceDetailDto, AppError> {
+    if kind == LoaderKind::Vanilla {
+        return Err(AppError::invalid_input("Vanilla не требует установки загрузчика."));
+    }
+    let uuid = parse_instance_id(instance_id)?;
+    let version = validate_loader_version(loader_version)?;
+    let _guard = state.try_lock_instance(&uuid)?;
+    let instance = instances::load_instance(state, instance_id).await?;
+    install_loader_into_instance(state, &instance, kind, &version, reporter).await?;
+    instances::get_instance(state, instance_id).await
 }
 
 /// Гарантирует наличие установленного resolved-профиля загрузчика перед проверкой файлов и запуском.
@@ -476,9 +586,7 @@ pub async fn ensure_loader_for_launch(
         "installing",
         Some(&format!("Установка {} {version}…", loader_label(instance.loader.kind))),
     );
-    let (resolved_id, _) = install_and_merge(state, &instance, instance.loader.kind, &version, reporter).await?;
-    let uuid = parse_instance_id(&instance.id)?;
-    persist_loader_metadata(state, &uuid, instance.loader.kind, &version, &resolved_id).await
+    install_loader_into_instance(state, &instance, instance.loader.kind, &version, reporter).await
 }
 
 #[cfg(test)]
@@ -520,6 +628,65 @@ mod tests {
         assert!(neoforge::installer_url("1.20.1", "47.1.106").ends_with("forge-1.20.1-47.1.106-installer.jar"));
         assert!(neoforge::installer_url("1.21.1", "21.1.72").ends_with("neoforge-21.1.72-installer.jar"));
         assert!(forge::installer_url("1.20.1", "47.2.0").ends_with("forge-1.20.1-47.2.0-installer.jar"));
+    }
+
+    #[test]
+    fn parses_sha1_checksum_text() {
+        let sha = "0deb8e547a9e3f098a4c9f082903499703c52f5d";
+        assert_eq!(parse_sha1_text(&format!("{sha}  forge-installer.jar\n")), Some(sha.to_string()));
+        assert_eq!(parse_sha1_text(&sha.to_uppercase()), Some(sha.to_string()));
+        assert_eq!(parse_sha1_text("<html>not found</html>"), None);
+        assert_eq!(parse_sha1_text("abc"), None);
+    }
+
+    #[test]
+    fn validates_loader_version_characters() {
+        assert_eq!(validate_loader_version(" 0.16.9 ").expect("valid"), "0.16.9");
+        assert_eq!(validate_loader_version("47.3.0").expect("valid"), "47.3.0");
+        assert!(validate_loader_version("  ").is_err());
+        assert!(validate_loader_version("1.0/../../evil").is_err());
+        assert!(validate_loader_version("1.0?x=1").is_err());
+        assert!(validate_loader_version(&"1".repeat(65)).is_err());
+    }
+
+    #[tokio::test]
+    async fn persists_loader_metadata_in_readable_instance_folder() {
+        use crate::test_support::TestEnv;
+        let env = TestEnv::new();
+        let created = instances::create_instance(
+            &env.state,
+            crate::core::instances::CreateInstanceInput {
+                name: "Fabric Pack".into(),
+                minecraft_version: "1.21.1".into(),
+                loader_kind: None,
+                loader_version: None,
+                task_id: None,
+            },
+        )
+        .await
+        .expect("create instance");
+        let uuid = parse_instance_id(&created.instance.id).expect("uuid");
+        let dir = env
+            .state
+            .paths
+            .instance_dir(&created.instance.id)
+            .expect("instance dir");
+        // Новая сборка лежит в читаемой папке, а не в legacy-каталоге с UUID.
+        assert!(dir.ends_with(format!("Fabric Pack ({})", &uuid.simple().to_string()[..8])));
+        assert!(!env.state.paths.instances_dir.join(uuid.to_string()).exists());
+
+        let updated = persist_loader_metadata(&env.state, &uuid, LoaderKind::Fabric, "0.16.9", "fabric-1.21.1-0.16.9")
+            .await
+            .expect("persist loader metadata");
+        assert_eq!(updated.loader.kind, LoaderKind::Fabric);
+        assert_eq!(updated.loader.version.as_deref(), Some("0.16.9"));
+        assert_eq!(updated.loader.resolved_version_id.as_deref(), Some("fabric-1.21.1-0.16.9"));
+
+        let reloaded = instances::load_instance(&env.state, &created.instance.id)
+            .await
+            .expect("load instance");
+        assert_eq!(reloaded.loader.kind, LoaderKind::Fabric);
+        assert_eq!(reloaded.loader.resolved_version_id.as_deref(), Some("fabric-1.21.1-0.16.9"));
     }
 
     #[test]

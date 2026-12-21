@@ -41,7 +41,20 @@ function getFocusable(container: HTMLElement | null): HTMLElement[] {
   );
 }
 
-/** Доступное модальное окно: портал, focus trap, Escape, возврат фокуса. */
+// Счётчик открытых модалок: фон (#root) получает `inert`, пока открыт хотя бы один диалог.
+let openModalCount = 0;
+
+function updateAppInert(): void {
+  const root = document.getElementById("root");
+  if (!root) return;
+  if (openModalCount > 0) {
+    root.setAttribute("inert", "");
+  } else {
+    root.removeAttribute("inert");
+  }
+}
+
+/** Доступное модальное окно: портал, focus trap, Escape, возврат фокуса, inert-фон. */
 export function Modal({
   open,
   onClose,
@@ -67,6 +80,8 @@ export function Modal({
     const previousActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
+    openModalCount += 1;
+    updateAppInert();
 
     const focusTimer = window.setTimeout(() => {
       const panel = panelRef.current;
@@ -113,6 +128,8 @@ export function Modal({
       window.clearTimeout(focusTimer);
       document.removeEventListener("keydown", handleKeyDown, true);
       document.body.style.overflow = previousOverflow;
+      openModalCount = Math.max(0, openModalCount - 1);
+      updateAppInert();
       if (previousActive && document.contains(previousActive)) {
         previousActive.focus();
       }
@@ -140,7 +157,7 @@ export function Modal({
         aria-describedby={description ? descriptionId : undefined}
         tabIndex={-1}
         className={cn(
-          "relative z-10 flex max-h-[calc(100vh-32px)] w-full animate-modal-in flex-col overflow-hidden rounded-2xl border border-slate-800/80 bg-frost-sidebar/95 text-frost-text shadow-2xl shadow-black/40 backdrop-blur-2xl focus:outline-none",
+          "relative z-10 flex max-h-[calc(100vh-32px)] w-full animate-modal-in flex-col overflow-hidden rounded-2xl border border-slate-800/80 bg-frost-sidebar/95 text-frost-text shadow-xl shadow-black/25 backdrop-blur-2xl focus:outline-none",
           SIZE_CLASSES[size],
         )}
       >
@@ -150,7 +167,7 @@ export function Modal({
               {title}
             </h2>
             {description ? (
-              <p id={descriptionId} className="mt-1.5 text-sm leading-relaxed text-frost-muted">
+              <p id={descriptionId} className="mt-2 text-sm leading-relaxed text-frost-muted">
                 {description}
               </p>
             ) : null}
@@ -162,13 +179,13 @@ export function Modal({
               className="-mr-1 -mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-frost-muted transition-colors hover:bg-white/[0.05] hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
               aria-label="Закрыть окно"
             >
-              <X className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+              <X className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
             </button>
           )}
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-5">{children}</div>
         {footer ? (
-          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-800/70 bg-frost-bg/25 px-6 py-4">
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-800/70 bg-frost-bg/25 px-6 py-4">
             {footer}
           </div>
         ) : null}

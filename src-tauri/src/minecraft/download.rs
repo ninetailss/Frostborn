@@ -8,9 +8,14 @@ use std::time::Duration;
 use futures_util::stream::{self, StreamExt};
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 use crate::core::progress::TaskReporter;
 use crate::error::AppError;
+
+/// Жёсткий предел на один скачиваемый файл (защита от переполнения диска
+/// вредоносным/сломанным сервером, если размер не заявлен в задании).
+pub const MAX_SINGLE_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DownloadJob {
@@ -162,7 +167,33 @@ fn part_path(destination: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".to_string());
-    destination.with_file_name(format!(".{name}.part"))
+    // Уникальный суффикс: параллельные загрузки в один каталог не делят один `.part`.
+    let suffix = Uuid::new_v4().simple().to_string();
+    destination.with_file_name(format!(".{name}.{}.part", &suffix[..8]))
+}
+
+/// Удаляет временный `.part` при любом раннем выходе (ошибка, отмена, дроп future).
+struct PartFileGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    fn disarm(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn download_error(message: impl Into<String>, job: &DownloadJob, details: impl Into<String>) -> AppError {
@@ -208,7 +239,19 @@ async fn download_attempt(
             .await
             .map_err(|err| download_error("Не удалось создать каталог назначения.", job, err.to_string()))?;
     }
-    let mut file = tokio::fs::File::create(&part_path(&job.destination))
+    if let (Some(expected), Some(length)) = (job.size, response.content_length()) {
+        if length != expected {
+            return Err(AppError::coded_details(
+                "HASH_MISMATCH",
+                "Размер файла на сервере не совпал с ожидаемым.",
+                format!("{}: Content-Length {length}, ожидалось {expected}", job.label_text()),
+            ));
+        }
+    }
+    let part = part_path(&job.destination);
+    // Guard объявлен ДО файла: при раннем выходе файл закрывается раньше, чем удаляется `.part`.
+    let mut part_guard = PartFileGuard::new(part.clone());
+    let mut file = tokio::fs::File::create(&part)
         .await
         .map_err(|err| download_error("Не удалось создать временный файл.", job, err.to_string()))?;
     let mut sha1_hasher = job.sha1.as_ref().map(|_| sha1::Sha1::new());
@@ -218,15 +261,11 @@ async fn download_attempt(
     let mut total_read: u64 = 0;
     while let Some(chunk) = stream.next().await {
         if reporter.check_cancelled().is_err() {
-            drop(file);
-            let _ = tokio::fs::remove_file(part_path(&job.destination)).await;
             return Err(AppError::coded("TASK_CANCELLED", "Операция отменена."));
         }
         let bytes = match chunk {
             Ok(bytes) => bytes,
             Err(err) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(part_path(&job.destination)).await;
                 return Err(AppError::coded_details(
                     "DOWNLOAD_FAILED_RETRY",
                     "Обрыв соединения при загрузке файла.",
@@ -234,9 +273,25 @@ async fn download_attempt(
                 ));
             }
         };
+        let next_total = total_read.saturating_add(bytes.len() as u64);
+        // Обрываем поток сразу при превышении заявленного размера или жёсткого лимита.
+        if let Some(expected) = job.size {
+            if next_total > expected {
+                return Err(AppError::coded_details(
+                    "HASH_MISMATCH",
+                    "Размер скачанного файла превысил ожидаемый.",
+                    format!("{}: ожидалось {expected}", job.label_text()),
+                ));
+            }
+        }
+        if next_total > MAX_SINGLE_FILE_BYTES {
+            return Err(download_error(
+                "Файл превысил допустимый размер загрузки.",
+                job,
+                format!("лимит {MAX_SINGLE_FILE_BYTES} байт"),
+            ));
+        }
         if let Err(err) = file.write_all(&bytes).await {
-            drop(file);
-            let _ = tokio::fs::remove_file(part_path(&job.destination)).await;
             return Err(download_error("Не удалось записать файл.", job, err.to_string()));
         }
         if let Some(hasher) = sha1_hasher.as_mut() {
@@ -248,18 +303,16 @@ async fn download_attempt(
         if let Some(hasher) = sha512_hasher.as_mut() {
             hasher.update(&bytes);
         }
-        total_read += bytes.len() as u64;
+        total_read = next_total;
         reporter.add_bytes(bytes.len() as u64);
     }
     file.flush()
         .await
         .map_err(|err| download_error("Не удалось сохранить файл.", job, err.to_string()))?;
     drop(file);
-    let part = part_path(&job.destination);
 
     if let Some(expected) = &job.size {
         if total_read != *expected {
-            let _ = tokio::fs::remove_file(&part).await;
             return Err(AppError::coded_details(
                 "HASH_MISMATCH",
                 "Размер скачанного файла не совпал с ожидаемым.",
@@ -270,7 +323,6 @@ async fn download_attempt(
     if let (Some(hasher), Some(expected)) = (sha1_hasher, &job.sha1) {
         let digest: [u8; 20] = hasher.finalize().into();
         if !hash_matches(&hex_encode(&digest), expected) {
-            let _ = tokio::fs::remove_file(&part).await;
             return Err(AppError::coded_details(
                 "HASH_MISMATCH",
                 "SHA-1 скачанного файла не совпал с ожидаемым.",
@@ -281,7 +333,6 @@ async fn download_attempt(
     if let (Some(hasher), Some(expected)) = (sha256_hasher, &job.sha256) {
         let digest: [u8; 32] = hasher.finalize().into();
         if !hash_matches(&hex_encode(&digest), expected) {
-            let _ = tokio::fs::remove_file(&part).await;
             return Err(AppError::coded_details(
                 "HASH_MISMATCH",
                 "SHA-256 скачанного файла не совпал с ожидаемым.",
@@ -292,7 +343,6 @@ async fn download_attempt(
     if let (Some(hasher), Some(expected)) = (sha512_hasher, &job.sha512) {
         let digest: [u8; 64] = hasher.finalize().into();
         if !hash_matches(&hex_encode(&digest), expected) {
-            let _ = tokio::fs::remove_file(&part).await;
             return Err(AppError::coded_details(
                 "HASH_MISMATCH",
                 "SHA-512 скачанного файла не совпал с ожидаемым.",
@@ -312,6 +362,7 @@ async fn download_attempt(
             .await
             .map_err(|err| download_error("Не удалось переместить скачанный файл.", job, err.to_string()))?;
     }
+    part_guard.disarm();
     Ok(true)
 }
 
@@ -399,31 +450,24 @@ pub async fn download_jobs(
             }
         }
     });
-    let results: Vec<Result<bool, AppError>> = stream::iter(futures)
-        .buffer_unordered(concurrency.max(1))
-        .collect()
-        .await;
+    let mut stream = stream::iter(futures).buffer_unordered(concurrency.max(1));
 
     let mut downloaded = 0u64;
     let mut skipped = 0u64;
     let mut first_error: Option<AppError> = None;
-    let mut cancel_error: Option<AppError> = None;
-    for result in results {
+    // При первой ошибке/отмене прекращаем пакет: незавершённые future дропаются,
+    // а их PartFileGuard удаляет временные `.part`-файлы.
+    while let Some(result) = stream.next().await {
         match result {
             Ok(true) => downloaded += 1,
             Ok(false) => skipped += 1,
             Err(err) => {
-                if err.code() == "TASK_CANCELLED" {
-                    cancel_error.get_or_insert(err);
-                } else if first_error.is_none() {
-                    first_error = Some(err);
-                }
+                first_error = Some(err);
+                break;
             }
         }
     }
-    if let Some(err) = cancel_error {
-        return Err(err);
-    }
+    drop(stream);
     if let Some(err) = first_error {
         return Err(err);
     }
@@ -529,6 +573,41 @@ mod tests {
             .expect_err("hash mismatch");
         assert_eq!(error.code(), "HASH_MISMATCH");
         assert!(!destination.exists());
-        assert!(!part_path(&destination).exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&env.root)
+            .expect("read_dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "временные .part не удалены: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn aborts_stream_that_exceeds_declared_size() {
+        let env = TestEnv::new();
+        let base = start_http_server("hello-world").await;
+        let (_task_id, reporter) = begin_task(&env.state, None, "test", "Загрузка").expect("task");
+        let destination = env.root.join("big.bin");
+        let job = DownloadJob {
+            url: format!("{base}/big.bin"),
+            destination: destination.clone(),
+            sha1: None,
+            sha256: None,
+            sha512: None,
+            size: Some(3),
+            label: Some("big.bin".to_string()),
+        };
+        let error = download_jobs(&env.state.http, &reporter, vec![job], 4)
+            .await
+            .expect_err("oversized");
+        assert_eq!(error.code(), "HASH_MISMATCH");
+        assert!(!destination.exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&env.root)
+            .expect("read_dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "временные .part не удалены: {leftovers:?}");
     }
 }

@@ -17,6 +17,7 @@ use crate::state::AppState;
 use super::detect::{self, java_executable_name, JavaRuntime};
 
 const ADOPTIUM_LATEST: &str = "https://api.adoptium.net/v3/assets/latest";
+const MAX_TEMURIN_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct TemurinPackage {
@@ -86,14 +87,23 @@ async fn fetch_package(state: &AppState, major: u32) -> Result<TemurinPackage, A
         .as_str()
         .ok_or_else(|| download_error("В ответе Adoptium отсутствует ссылка на архив.", ""))?
         .to_string();
-    let checksum = package["checksum"].as_str().map(|value| {
-        value
-            .rsplit(':')
-            .next()
-            .unwrap_or(value)
-            .trim()
-            .to_ascii_lowercase()
-    });
+    if !url.starts_with("https://github.com/adoptium/") {
+        return Err(download_error(
+            "Adoptium API вернул неожиданный URL загрузки архива.",
+            url,
+        ));
+    }
+    let checksum = package["checksum"]
+        .as_str()
+        .map(|value| {
+            value
+                .rsplit(':')
+                .next()
+                .unwrap_or(value)
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|value| value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit()));
     let size = package["size"].as_u64();
     let version = first["version"]["semver"]
         .as_str()
@@ -137,9 +147,25 @@ async fn download_package(
         .map_err(|err| download_error("Не удалось создать файл архива Temurin.", err.to_string()))?;
     let mut hasher = Sha256::new();
     let mut stream = response.bytes_stream();
+    let mut written: u64 = 0;
     while let Some(chunk) = stream.next().await {
         reporter.check_cancelled()?;
         let bytes = chunk.map_err(|err| download_error("Обрыв при загрузке Temurin.", err.to_string()))?;
+        written = written.saturating_add(bytes.len() as u64);
+        if let Some(expected_size) = package.size {
+            if written > expected_size {
+                return Err(download_error(
+                    "Архив Temurin превысил заявленный размер.",
+                    format!("ожидалось {expected_size} байт"),
+                ));
+            }
+        }
+        if written > MAX_TEMURIN_ARCHIVE_BYTES {
+            return Err(download_error(
+                "Загрузка Temurin превысила допустимый размер.",
+                format!("лимит {MAX_TEMURIN_ARCHIVE_BYTES} байт"),
+            ));
+        }
         file.write_all(&bytes)
             .await
             .map_err(|err| download_error("Не удалось записать архив Temurin.", err.to_string()))?;
@@ -209,16 +235,21 @@ async fn install_inner(
         reporter.check_cancelled()?;
 
         let archive_path = staging.join(if cfg!(windows) { "temurin.zip" } else { "temurin.tar.gz" });
+        // Fail-closed: без SHA-256 из Adoptium API архив не принимаем.
+        let expected_sha256 = package.checksum.clone().ok_or_else(|| {
+            download_error(
+                "Adoptium API не вернул SHA-256 для Temurin. Загрузка остановлена для безопасности.",
+                &package.url,
+            )
+        })?;
         let sha256 = download_package(state, reporter, &package, &archive_path).await?;
         reporter.check_cancelled()?;
         reporter.set_stage("verifying", Some("Проверка SHA-256…"));
-        if let Some(expected) = &package.checksum {
-            if !expected.eq_ignore_ascii_case(&sha256) {
-                return Err(AppError::coded(
-                    "HASH_MISMATCH",
-                    "Контрольная сумма скачанного Temurin не совпала с SHA-256 из Adoptium API.",
-                ));
-            }
+        if !expected_sha256.eq_ignore_ascii_case(&sha256) {
+            return Err(AppError::coded(
+                "HASH_MISMATCH",
+                "Контрольная сумма скачанного Temurin не совпала с SHA-256 из Adoptium API.",
+            ));
         }
 
         reporter.set_stage("extracting", Some("Распаковка Temurin…"));
@@ -247,14 +278,27 @@ async fn install_inner(
             .paths
             .runtimes_dir
             .join(format!("temurin-{major}-{os}-{arch}"));
-        if final_dir.exists() {
-            tokio::fs::remove_dir_all(&final_dir)
+        // Атомарная замена: старый рантайм уводим в backup, при ошибке возвращаем на место,
+        // чтобы каталог рантайма не исчезал из-под параллельного запуска.
+        let backup_dir = state
+            .paths
+            .runtimes_dir
+            .join(format!(".replace-{}", Uuid::new_v4().simple()));
+        let had_existing = final_dir.exists();
+        if had_existing {
+            tokio::fs::rename(&final_dir, &backup_dir)
                 .await
                 .map_err(|err| download_error("Не удалось заменить старый рантайм Temurin.", err.to_string()))?;
         }
-        tokio::fs::rename(&root, &final_dir)
-            .await
-            .map_err(|err| download_error("Не удалось переместить Temurin в runtimes/.", err.to_string()))?;
+        if let Err(err) = tokio::fs::rename(&root, &final_dir).await {
+            if had_existing {
+                let _ = tokio::fs::rename(&backup_dir, &final_dir).await;
+            }
+            return Err(download_error("Не удалось переместить Temurin в runtimes/.", err.to_string()));
+        }
+        if had_existing {
+            let _ = tokio::fs::remove_dir_all(&backup_dir).await;
+        }
 
         let manifest = serde_json::json!({
             "major": major,
@@ -299,8 +343,13 @@ pub async fn install_temurin(
     }
     let label = format!("Temurin {major}");
     let (task_id, reporter) = begin_task(state, requested_task_id, "java", &label)?;
+    // Сериализует установку рантаймов: исключает параллельное удаление/подмену каталога Temurin.
+    let _install_guard = state.java_install_lock.lock().await;
 
-    let existing = detect::detect_local_runtimes(&state.paths)
+    let paths_for_detect = state.paths.clone();
+    let existing = tokio::task::spawn_blocking(move || detect::detect_local_runtimes(&paths_for_detect))
+        .await
+        .map_err(|err| AppError::internal(format!("Ошибка поиска Java: {err}")))?
         .into_iter()
         .find(|runtime| runtime.major == major && runtime.vendor.to_lowercase().contains("temurin"));
     if let Some(runtime) = existing {

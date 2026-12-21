@@ -157,13 +157,28 @@ async fn check_updates_internal(
         .into_iter()
         .collect();
 
-    let current_map = modrinth::version_files_current(&state.http, &unique_hashes).await?;
-    let loaders: Vec<String> = loader_slug(instance.loader.kind)
-        .map(|slug| vec![slug.to_string()])
+    // Сбой Modrinth API не должен ломать проверку обновлений CurseForge-модов из content-index:
+    // при ошибке просто пропускаем Modrinth-часть.
+    let (current_map, update_map) = if unique_hashes.is_empty() {
+        (HashMap::new(), HashMap::new())
+    } else {
+        let current = modrinth::version_files_current(&state.http, &unique_hashes)
+            .await
+            .unwrap_or_default();
+        let loaders: Vec<String> = loader_slug(instance.loader.kind)
+            .map(|slug| vec![slug.to_string()])
+            .unwrap_or_default();
+        let game_versions = vec![instance.minecraft_version.clone()];
+        let update = modrinth::version_files_update(
+            &state.http,
+            &unique_hashes,
+            &loaders,
+            &game_versions,
+        )
+        .await
         .unwrap_or_default();
-    let game_versions = vec![instance.minecraft_version.clone()];
-    let update_map =
-        modrinth::version_files_update(&state.http, &unique_hashes, &loaders, &game_versions).await?;
+        (current, update)
+    };
     let index = load_content_index(game_dir);
 
     let mut title_cache: HashMap<String, String> = HashMap::new();
@@ -186,7 +201,9 @@ async fn check_updates_internal(
                         find_index_entry(&index, "mods", file_name).map(|e| e.version_number.clone())
                     })
                     .unwrap_or_else(|| "установленная".to_string());
-                let new_raw = sanitize_download_filename(&new_version.file.filename)?;
+                let Ok(new_raw) = sanitize_download_filename(&new_version.file.filename) else {
+                    continue;
+                };
                 let title = project_title(
                     state,
                     CatalogSource::Modrinth,
@@ -274,7 +291,9 @@ async fn check_updates_internal(
                     })
             });
             if let Some(latest) = newer.into_iter().next() {
-                let new_raw = sanitize_download_filename(&latest.file.filename)?;
+                let Ok(new_raw) = sanitize_download_filename(&latest.file.filename) else {
+                    continue;
+                };
                 let title = project_title(
                     state,
                     CatalogSource::Curseforge,

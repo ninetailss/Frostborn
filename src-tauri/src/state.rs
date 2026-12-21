@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tauri::AppHandle;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -12,7 +11,7 @@ use crate::auth::elyby::PendingElybyFlow;
 use crate::auth::microsoft::PendingMicrosoftFlow;
 use crate::core::config::{self, AppConfig};
 use crate::error::AppError;
-use crate::events::{EventSink, TauriEventSink};
+use crate::events::EventSink;
 use crate::minecraft::launch::SessionHub;
 use crate::p2p::host::P2pHub;
 use crate::paths::AppPaths;
@@ -33,8 +32,13 @@ pub struct AppState {
     /// Сериализует обновления accounts.json (read-modify-write).
     pub accounts_lock: AsyncMutex<()>,
     /// Сериализует создание/изменение/удаление сборок.
-    pub instances_lock: AsyncMutex<()>,
+    /// `Arc` позволяет фоновой задаче завершения игры дождаться блокировки при записи статистики.
+    pub instances_lock: Arc<AsyncMutex<()>>,
     pub launch_lock: AsyncMutex<()>,
+    /// Сериализует установку/замену рантаймов Java (Temurin).
+    pub java_install_lock: AsyncMutex<()>,
+    /// Сериализует чтение/запись снимка «Мои привычки» (shared/habits).
+    pub habits_lock: AsyncMutex<()>,
     instance_locks: Mutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>,
     pub http: reqwest::Client,
     tasks: Mutex<HashMap<String, TaskEntry>>,
@@ -45,6 +49,8 @@ pub struct AppState {
     pub microsoft_flows: Mutex<HashMap<String, PendingMicrosoftFlow>>,
     /// Активные OAuth-потоки Ely.by с временным loopback-listener.
     pub elyby_flows: Mutex<HashMap<String, PendingElybyFlow>>,
+    /// Мьютексы обновления токенов по id аккаунта.
+    account_refresh_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl AppState {
@@ -64,8 +70,10 @@ impl AppState {
             accounts: RwLock::new(accounts),
             config_lock: AsyncMutex::new(()),
             accounts_lock: AsyncMutex::new(()),
-            instances_lock: AsyncMutex::new(()),
+            instances_lock: Arc::new(AsyncMutex::new(())),
             launch_lock: AsyncMutex::new(()),
+            java_install_lock: AsyncMutex::new(()),
+            habits_lock: AsyncMutex::new(()),
             instance_locks: Mutex::new(HashMap::new()),
             http,
             tasks: Mutex::new(HashMap::new()),
@@ -74,12 +82,8 @@ impl AppState {
             p2p_hub: Arc::new(P2pHub::new()),
             microsoft_flows: Mutex::new(HashMap::new()),
             elyby_flows: Mutex::new(HashMap::new()),
+            account_refresh_locks: Mutex::new(HashMap::new()),
         })
-    }
-
-    pub fn initialize(handle: AppHandle) -> Result<Self, AppError> {
-        let paths = AppPaths::resolve()?;
-        Self::new(paths, Arc::new(TauriEventSink::new(handle)))
     }
 
     pub fn data_changed(&self, entity: &str, instance_id: Option<&str>) {
@@ -94,6 +98,26 @@ impl AppState {
         map.entry(*id)
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
+    }
+
+    /// Per-account мьютекс обновления OAuth-токенов (ротация refresh_token не должна гоняться).
+    pub fn account_refresh_lock(&self, account_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .account_refresh_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    /// Удаляет запись блокировки удалённой сборки, чтобы карта не росла бесконечно.
+    pub fn forget_instance_lock(&self, id: &Uuid) {
+        let mut map = self
+            .instance_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(id);
     }
 
     /// Пытается занять эксклюзивную блокировку сборки; если она уже занята — `INSTANCE_BUSY`.

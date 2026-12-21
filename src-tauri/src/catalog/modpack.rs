@@ -302,6 +302,21 @@ fn choose_loader_from_deps(deps: &std::collections::HashMap<String, String>) -> 
     (LoaderKind::Vanilla, None)
 }
 
+/// Загрузки из манифестов модпаков — только https. Loopback по http разрешён лишь в unit-тестах
+/// (локальный HTTP-сервер фикстуры), в продакшене такие URL отклоняются.
+fn is_allowed_download_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        if url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") {
+            return true;
+        }
+    }
+    false
+}
+
 fn build_mrpack_plan(archive: &mut zip::ZipArchive<File>, index_text: &str) -> Result<PackPlan, AppError> {
     let index: MrpackIndex = serde_json::from_str(index_text)
         .map_err(|err| invalid(format!("modrinth.index.json содержит некорректный JSON: {err}")))?;
@@ -341,7 +356,7 @@ fn build_mrpack_plan(archive: &mut zip::ZipArchive<File>, index_text: &str) -> R
         let url = file
             .downloads
             .iter()
-            .find(|url| url.starts_with("https://") || url.starts_with("http://"))
+            .find(|url| is_allowed_download_url(url))
             .cloned()
             .ok_or_else(|| invalid(format!("Для файла {key} не указан URL загрузки.")))?;
         let sha1 = file
@@ -612,6 +627,7 @@ fn extract_overrides_sync(
     zip_path: &Path,
     game_dir: &Path,
     entries: &[OverrideEntryPlan],
+    token: &tokio_util::sync::CancellationToken,
 ) -> Result<usize, AppError> {
     if entries.is_empty() {
         return Ok(0);
@@ -620,7 +636,11 @@ fn extract_overrides_sync(
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|err| invalid(format!("Архив модпака повреждён: {err}")))?;
     let mut count = 0usize;
+    let mut total_written: u64 = 0;
     for plan in entries {
+        if token.is_cancelled() {
+            return Err(AppError::coded("TASK_CANCELLED", "Операция отменена."));
+        }
         let mut entry = archive
             .by_index(plan.zip_index)
             .map_err(|err| invalid(format!("Не удалось прочитать запись архива overrides: {err}")))?;
@@ -651,9 +671,18 @@ fn extract_overrides_sync(
                 Some(format!("{}: {err}", target.display())),
             )
         })?;
-        io::copy(&mut entry, &mut out).map_err(|err| {
+        // Считаем фактически записанные байты, а не доверяем размеру из заголовка ZIP.
+        let remaining = MODPACK_MAX_TOTAL_BYTES.saturating_sub(total_written);
+        let mut limited = (&mut entry).take(remaining + 1);
+        let copied = io::copy(&mut limited, &mut out).map_err(|err| {
             AppError::storage_io("Ошибка распаковки overrides.", Some(err.to_string()))
         })?;
+        total_written = total_written.saturating_add(copied);
+        if total_written > MODPACK_MAX_TOTAL_BYTES {
+            return Err(invalid(
+                "Распакованный размер overrides превысил допустимый лимит.",
+            ));
+        }
         count += 1;
     }
     Ok(count)
@@ -846,7 +875,8 @@ async fn import_modpack_from_path(
     }
 
     reporter.set_stage("loader", Some("Создание сборки и установка загрузчика…"));
-    let created = instances::create_instance(
+    // Установка загрузчика — в рамках общей задачи импорта модпака (общая отмена и прогресс).
+    let created = instances::create_instance_with_reporter(
         state,
         CreateInstanceInput {
             name,
@@ -855,6 +885,7 @@ async fn import_modpack_from_path(
             loader_version,
             task_id: None,
         },
+        reporter,
     )
     .await?;
     let instance_id = created.instance.id.clone();
@@ -922,8 +953,9 @@ async fn import_modpack_from_path(
         let zip_clone = source_path.to_path_buf();
         let game_clone = game_dir.clone();
         let overrides = plan.overrides.clone();
+        let overrides_token = reporter.token().clone();
         let overrides_extracted = tokio::task::spawn_blocking(move || {
-            extract_overrides_sync(&zip_clone, &game_clone, &overrides)
+            extract_overrides_sync(&zip_clone, &game_clone, &overrides, &overrides_token)
         })
         .await
         .map_err(|err| AppError::internal(format!("Ошибка распаковки overrides: {err}")))??;
@@ -939,7 +971,7 @@ async fn import_modpack_from_path(
             overrides_extracted,
         )
         .await?;
-        habits::apply_for_new_game_dir(state, &game_dir, HabitTrigger::Create)?;
+        habits::apply_for_new_game_dir(state, &game_dir, HabitTrigger::Create).await?;
         Ok(())
     }
     .await;

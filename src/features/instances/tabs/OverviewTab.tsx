@@ -31,7 +31,7 @@ import {
   monogram,
   sourceLabel,
 } from "../../../lib/format";
-import { api, findActiveAccount, toAppError } from "../../../lib/ipc";
+import { api, findLaunchAccount, toAppError } from "../../../lib/ipc";
 import type { AccountsView, HabitsSnapshot, InstanceDetail } from "../../../lib/types";
 import { CaptureHabitsModal } from "../CaptureHabitsModal";
 
@@ -45,7 +45,8 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
   const { push } = useToast();
   const { tasks } = useTaskProgress();
   const dto = instance;
-  const activeAccount = findActiveAccount(accounts);
+  // Аккаунт, с которым сборка реально запустится (lastAccountId → глобальный активный).
+  const activeAccount = findLaunchAccount(accounts, dto.lastAccountId);
   const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
   const [verifying, setVerifying] = useState(false);
   const verifyProgress = verifyTaskId ? tasks[verifyTaskId] : undefined;
@@ -63,8 +64,13 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
       ? ""
       : ` ${dto.loader.version ?? ""}`.trimEnd();
 
+  const cancelVerify = async () => {
+    if (!verifyTaskId) return;
+    await api.cancelTask(verifyTaskId).catch(() => undefined);
+  };
+
   const handleVerifyFiles = async () => {
-    if (verifying) return;
+    if (verifying || instance.running) return;
     const taskId = crypto.randomUUID();
     setVerifyTaskId(taskId);
     setVerifying(true);
@@ -112,7 +118,7 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
                 action={
                   <Link
                     to="/accounts"
-                    className="rounded-md text-xs font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                    className="rounded-md text-xs font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
                   >
                     Сменить
                   </Link>
@@ -127,7 +133,7 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
                 action={
                   <Link
                     to="/accounts"
-                    className="rounded-md text-xs font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                    className="rounded-md text-xs font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
                   >
                     К аккаунтам
                   </Link>
@@ -146,7 +152,7 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
               action={
                 <Link
                   to={`/instances/${instance.id}?tab=launch`}
-                  className="rounded-md text-xs font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                  className="rounded-md text-xs font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
                 >
                   Настроить
                 </Link>
@@ -167,7 +173,7 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
                 action={
                   <Link
                     to={`/instances/${instance.id}?tab=console`}
-                    className="rounded-md text-xs font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                    className="rounded-md text-xs font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
                   >
                     Консоль
                   </Link>
@@ -229,6 +235,12 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
                   size="sm"
                   icon={ShieldCheck}
                   loading={verifying}
+                  disabled={instance.running}
+                  title={
+                    instance.running
+                      ? "Остановите игру, чтобы проверить и починить файлы"
+                      : "Проверить файлы игры и восстановить повреждённые"
+                  }
                   onClick={handleVerifyFiles}
                 >
                   Проверить и починить
@@ -260,7 +272,7 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
               }
             />
             {verifyProgress && verifying ? (
-              <TaskProgressView task={verifyProgress} className="mt-3" />
+              <TaskProgressView task={verifyProgress} className="mt-3" onCancel={cancelVerify} />
             ) : null}
           </div>
         </Card>
@@ -274,14 +286,14 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
             action={
               <Link
                 to="/accounts"
-                className="rounded-md text-xs font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                className="rounded-md text-xs font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
               >
                 Управлять
               </Link>
             }
           />
           {activeAccount ? (
-            <div className="mt-4 flex items-center gap-3.5">
+            <div className="mt-4 flex items-center gap-3">
               <div
                 className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-slate-800/80 bg-frost-bg/50 text-base font-semibold text-sky-300"
                 aria-hidden="true"
@@ -304,7 +316,7 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
               Аккаунт не выбран.{" "}
               <Link
                 to="/accounts"
-                className="font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                className="font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
               >
                 Добавить аккаунт
               </Link>
@@ -330,7 +342,7 @@ export function OverviewTab({ instance, accounts }: OverviewTabProps) {
             <div className="pt-3">
               <dt className="text-xs font-medium text-frost-muted">Папка .minecraft</dt>
               <dd
-                className="mt-1 break-all font-mono text-[11px] leading-relaxed text-frost-muted/85"
+                className="mt-1 break-all font-mono text-xs leading-relaxed text-frost-muted"
                 title={instance.paths.gameDir}
               >
                 {instance.paths.gameDir}
@@ -370,7 +382,7 @@ interface ReadinessRowProps {
 
 function ReadinessRow({ tone, icon: Icon, title, description, action }: ReadinessRowProps) {
   return (
-    <div className="flex items-start gap-3 border-t border-slate-800/60 py-3.5 first:border-t-0 first:pt-0 last:pb-0">
+    <div className="flex items-start gap-3 border-t border-slate-800/60 py-4 first:border-t-0 first:pt-0 last:pb-0">
       <span
         className={cn(
           "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border",
@@ -398,7 +410,7 @@ interface ActionRowProps {
 
 function ActionRow({ title, description, action }: ActionRowProps) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/60 py-3.5 first:border-t-0 first:pt-0 last:pb-0">
+    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/60 py-4 first:border-t-0 first:pt-0 last:pb-0">
       <div className="min-w-0 flex-1 basis-52">
         <div className="text-sm font-medium text-frost-text">{title}</div>
         <p className="mt-0.5 text-xs leading-relaxed text-frost-muted">{description}</p>
@@ -410,12 +422,12 @@ function ActionRow({ title, description, action }: ActionRowProps) {
 
 function InfoRow({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
   return (
-    <div className="flex items-start justify-between gap-4 py-2.5 first:pt-0">
+    <div className="flex items-start justify-between gap-4 py-3 first:pt-0">
       <dt className="shrink-0 text-xs text-frost-muted">{label}</dt>
       <dd
         className={cn(
-          "min-w-0 break-all text-right text-[13px] text-frost-text",
-          mono && "font-mono text-xs text-slate-200",
+          "min-w-0 break-all text-right text-sm text-frost-text",
+          mono && "font-mono text-xs text-frost-text",
         )}
       >
         {value}

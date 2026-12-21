@@ -166,10 +166,11 @@ fn collect_local_entries_sync(game_dir: &Path) -> Result<Vec<(String, PathBuf, O
             return;
         };
         for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
+            let path = entry.path();
+            // symlink_metadata + проверка reparse point: junction Windows не считается symlink в file_type().
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            let path = entry.path();
             let Ok(relative) = path.strip_prefix(game_dir) else {
                 continue;
             };
@@ -178,25 +179,25 @@ fn collect_local_entries_sync(game_dir: &Path) -> Result<Vec<(String, PathBuf, O
                 .map(|component| component.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            if file_type.is_symlink() {
+            if storage::is_symlink_or_reparse(&meta) {
                 out.push((rel_string, path, None));
-            } else if file_type.is_dir() {
+            } else if meta.is_dir() {
                 walk(game_dir, &path, out);
-            } else if file_type.is_file() {
+            } else if meta.is_file() {
                 out.push((rel_string, path.clone(), Some(path)));
             }
         }
     }
     for dir_name in MANAGED_DIRS {
         let dir_path = game_dir.join(dir_name);
-        if dir_path.is_dir() {
-            if let Ok(meta) = fs::symlink_metadata(&dir_path) {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    continue;
-                }
-            }
-            walk(game_dir, &dir_path, &mut out);
+        let Ok(meta) = fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        // Корневые управляемые каталоги не могут быть ссылками/junction — не следуем по ним.
+        if storage::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            continue;
         }
+        walk(game_dir, &dir_path, &mut out);
     }
     Ok(out)
 }
@@ -422,6 +423,13 @@ fn p2p_staging_dir(game_dir: &Path, task_id: &str) -> PathBuf {
         .join(format!("p2p-staging-{suffix}"))
 }
 
+/// Чистит опустевшие подкаталоги только внутри управляемых каталогов (сами корни сохраняются).
+fn cleanup_managed_empty_dirs(game_dir: &Path) {
+    for dir_name in MANAGED_DIRS {
+        cleanup_empty_dirs_sync(&game_dir.join(dir_name), true);
+    }
+}
+
 fn cleanup_empty_dirs_sync(dir: &Path, keep_root: bool) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -513,24 +521,6 @@ pub async fn p2p_join(
             if let Some(message) = compatibility_error(&existing, &manifest) {
                 return Err(AppError::invalid_input(message));
             }
-            // Обновляем загрузчик до версии из манифеста, если она отличается.
-            if manifest.profile.loader.kind != LoaderKind::Vanilla {
-                if let Some(required_version) = &manifest.profile.loader.version {
-                    let needs_update = existing.loader.version.as_deref() != Some(required_version.as_str())
-                        || existing.loader.resolved_version_id.is_none();
-                    if needs_update {
-                        reporter.set_stage("loader", Some("Обновление версии загрузчика…"));
-                        loaders::install_loader(
-                            state,
-                            &existing.id,
-                            manifest.profile.loader.kind,
-                            required_version.clone(),
-                            None,
-                        )
-                        .await?;
-                    }
-                }
-            }
             (existing.id, existing.name)
         } else {
             let name = instances::validate_instance_name(&sanitize_manifest_instance_name(
@@ -574,7 +564,26 @@ pub async fn p2p_join(
 
         let sync_result: Result<P2pJoinResultDto, AppError> = async {
             let _guard = state.try_lock_instance(&uuid)?;
-            let instance = instances::load_instance(state, &instance_id).await?;
+            let mut instance = instances::load_instance(state, &instance_id).await?;
+            // Загрузчик обновляем под той же блокировкой сборки и в рамках общей задачи синхронизации.
+            if manifest.profile.loader.kind != LoaderKind::Vanilla {
+                if let Some(required_version) = &manifest.profile.loader.version {
+                    let needs_update = instance.loader.kind != manifest.profile.loader.kind
+                        || instance.loader.version.as_deref() != Some(required_version.as_str())
+                        || instance.loader.resolved_version_id.is_none();
+                    if needs_update {
+                        reporter.set_stage("loader", Some("Обновление версии загрузчика…"));
+                        instance = loaders::install_loader_into_instance(
+                            state,
+                            &instance,
+                            manifest.profile.loader.kind,
+                            required_version,
+                            &reporter,
+                        )
+                        .await?;
+                    }
+                }
+            }
             let game_dir = game_dir_for_instance(&state.paths, &instance_id)?;
             reporter.check_cancelled()?;
 
@@ -643,93 +652,128 @@ pub async fn p2p_join(
             }
 
             reporter.set_stage("applying", Some("Применение синхронизированных файлов…"));
-            // 1. Удаляем лишние файлы и символические ссылки в управляемых каталогах.
-            let mut removed_count = 0u32;
-            for extra_path in &diff.extra {
-                let mut relative = PathBuf::new();
-                for part in extra_path.split('/') {
-                    if part.is_empty() || part == "." || part == ".." {
+            // Фаза применения неделима (как восстановление мира): отмена проверяется только до неё,
+            // чтобы не оставить сборку в частично синхронизированном состоянии.
+            for dir_name in MANAGED_DIRS {
+                let dir_path = game_dir.join(dir_name);
+                if let Ok(meta) = fs::symlink_metadata(&dir_path) {
+                    if storage::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                        return Err(join_error(
+                            format!(
+                                "Каталог {dir_name} является ссылкой или файлом — синхронизация остановлена."
+                            ),
+                            "P2P_SYNC_FAILED",
+                            dir_name.to_string(),
+                        ));
+                    }
+                }
+            }
+            let apply_result: Result<u32, AppError> = async {
+                // 1. Удаляем лишние файлы и символические ссылки в управляемых каталогах.
+                let mut removed_count = 0u32;
+                for extra_path in &diff.extra {
+                    let mut relative = PathBuf::new();
+                    for part in extra_path.split('/') {
+                        if part.is_empty() || part == "." || part == ".." {
+                            return Err(join_error(
+                                "Обнаружен недопустимый путь лишнего файла при синхронизации.",
+                                "P2P_SYNC_FAILED",
+                                extra_path.clone(),
+                            ));
+                        }
+                        relative.push(part);
+                    }
+                    let path = game_dir.join(&relative);
+                    if !path.starts_with(&game_dir) || path == game_dir {
                         return Err(join_error(
                             "Обнаружен недопустимый путь лишнего файла при синхронизации.",
                             "P2P_SYNC_FAILED",
                             extra_path.clone(),
                         ));
                     }
-                    relative.push(part);
-                }
-                let path = game_dir.join(&relative);
-                if !path.starts_with(&game_dir) || path == game_dir {
-                    return Err(join_error(
-                        "Обнаружен недопустимый путь лишнего файла при синхронизации.",
-                        "P2P_SYNC_FAILED",
-                        extra_path.clone(),
-                    ));
-                }
-                match fs::symlink_metadata(&path) {
-                    Ok(meta) => {
-                        let file_type = meta.file_type();
-                        if file_type.is_dir() && !file_type.is_symlink() {
-                            // Каталог не должен попадать в список extra (там только файлы и ссылки).
-                            continue;
+                    match fs::symlink_metadata(&path) {
+                        Ok(meta) => {
+                            let is_link = storage::is_symlink_or_reparse(&meta);
+                            let is_dir = meta.is_dir();
+                            if is_dir && !is_link {
+                                // Реальный каталог не должен попадать в список extra (там только файлы и ссылки).
+                                continue;
+                            }
+                            let removal = if is_dir {
+                                fs::remove_dir(&path)
+                            } else {
+                                fs::remove_file(&path)
+                            };
+                            removal.map_err(|err| {
+                                join_error(
+                                    format!("Не удалось удалить лишний файл {extra_path}: {err}"),
+                                    "P2P_SYNC_FAILED",
+                                    extra_path.clone(),
+                                )
+                            })?;
+                            removed_count += 1;
                         }
-                        fs::remove_file(&path).map_err(|err| {
-                            join_error(
-                                format!("Не удалось удалить лишний файл {extra_path}: {err}"),
-                                "P2P_SYNC_FAILED",
-                                extra_path.clone(),
-                            )
-                        })?;
-                        removed_count += 1;
+                        Err(_) => continue,
                     }
-                    Err(_) => continue,
                 }
-            }
-            cleanup_empty_dirs_sync(&game_dir, true);
+                cleanup_managed_empty_dirs(&game_dir);
 
-            // 2. Переносим проверенные staging-файлы в целевые пути.
-            for file in &downloads {
-                reporter.check_cancelled()?;
-                let relative_path = crate::catalog::validate_game_relative_path(
-                    &file.path,
-                    "P2P_INVALID_MANIFEST",
-                )?;
-                let source = staging_dir.join(&relative_path);
-                let dest = game_dir.join(&relative_path);
-                if let Some(parent) = dest.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                        join_error(
-                            format!("Не удалось создать каталог для {}: {err}", file.path),
-                            "P2P_SYNC_FAILED",
-                            file.path.clone(),
-                        )
-                    })?;
-                }
-                match tokio::fs::symlink_metadata(&dest).await {
-                    Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
-                        tokio::fs::remove_dir_all(&dest).await.map_err(|err| {
+                // 2. Переносим проверенные staging-файлы в целевые пути.
+                for file in &downloads {
+                    let relative_path = crate::catalog::validate_game_relative_path(
+                        &file.path,
+                        "P2P_INVALID_MANIFEST",
+                    )?;
+                    let source = staging_dir.join(&relative_path);
+                    let dest = game_dir.join(&relative_path);
+                    if let Some(parent) = dest.parent() {
+                        tokio::fs::create_dir_all(parent).await.map_err(|err| {
                             join_error(
-                                format!("Не удалось подготовить путь {}: {err}", file.path),
+                                format!("Не удалось создать каталог для {}: {err}", file.path),
                                 "P2P_SYNC_FAILED",
                                 file.path.clone(),
                             )
                         })?;
                     }
-                    Ok(_) => {
-                        let _ = tokio::fs::remove_file(&dest).await;
+                    match tokio::fs::symlink_metadata(&dest).await {
+                        // Ссылка/junction удаляется как ссылка, не затрагивая цель.
+                        Ok(meta) if storage::is_symlink_or_reparse(&meta) => {
+                            if meta.is_dir() {
+                                let _ = tokio::fs::remove_dir(&dest).await;
+                            } else {
+                                let _ = tokio::fs::remove_file(&dest).await;
+                            }
+                        }
+                        Ok(meta) if meta.is_dir() => {
+                            tokio::fs::remove_dir_all(&dest).await.map_err(|err| {
+                                join_error(
+                                    format!("Не удалось подготовить путь {}: {err}", file.path),
+                                    "P2P_SYNC_FAILED",
+                                    file.path.clone(),
+                                )
+                            })?;
+                        }
+                        Ok(_) => {
+                            let _ = tokio::fs::remove_file(&dest).await;
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {}
+                    tokio::fs::rename(&source, &dest).await.map_err(|err| {
+                        join_error(
+                            format!("Не удалось применить файл {}: {err}", file.path),
+                            "P2P_SYNC_FAILED",
+                            file.path.clone(),
+                        )
+                    })?;
                 }
-                if let Err(err) = tokio::fs::rename(&source, &dest).await {
-                    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-                    return Err(join_error(
-                        format!("Не удалось применить файл {}: {err}", file.path),
-                        "P2P_SYNC_FAILED",
-                        file.path.clone(),
-                    ));
-                }
+                cleanup_managed_empty_dirs(&game_dir);
+                Ok(removed_count)
             }
+            .await;
+            // Staging удаляется при любом исходе фазы применения.
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-            cleanup_empty_dirs_sync(&game_dir, true);
+            let removed_count = apply_result?;
 
             // 3. Обновляем content-index.json: удаляем записи вне манифеста и устаревшие для скачанных файлов.
             let manifest_paths: HashSet<String> = manifest.files.iter().map(|file| file.path.clone()).collect();
@@ -747,7 +791,7 @@ pub async fn p2p_join(
             if created_new {
                 persist_p2p_source(state, &instance_id, &manifest).await?;
                 reporter.set_stage("habits", Some("Применение «Моих привычек»…"));
-                habits::apply_for_new_game_dir(state, &game_dir, HabitTrigger::Create)?;
+                habits::apply_for_new_game_dir(state, &game_dir, HabitTrigger::Create).await?;
             }
 
             state.data_changed(entities::MODS, Some(&instance_id));
@@ -803,23 +847,39 @@ pub async fn p2p_join(
         Err(err) => {
             if err.code() == "TASK_CANCELLED" {
                 reporter.finish_cancelled();
+                let status = state.p2p_hub.set_client_status(
+                    "cancelled",
+                    Some("Синхронизация отменена."),
+                    None,
+                );
+                emit_p2p_status(
+                    &state.events,
+                    "client",
+                    "cancelled",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    status.message.as_deref(),
+                );
             } else {
                 reporter.finish_error(&err.to_string());
+                let status = state
+                    .p2p_hub
+                    .set_client_status("error", None, Some(&err.to_string()));
+                emit_p2p_status(
+                    &state.events,
+                    "client",
+                    "error",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&err.to_string()),
+                    status.message.as_deref(),
+                );
             }
-            let status = state
-                .p2p_hub
-                .set_client_status("error", None, Some(&err.to_string()));
-            emit_p2p_status(
-                &state.events,
-                "client",
-                "error",
-                None,
-                None,
-                None,
-                None,
-                Some(&err.to_string()),
-                status.message.as_deref(),
-            );
         }
     }
     state.finish_task(&task_id);

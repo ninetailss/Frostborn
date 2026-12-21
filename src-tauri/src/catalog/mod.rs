@@ -309,6 +309,8 @@ pub fn sanitize_download_filename(raw: &str) -> Result<String, AppError> {
             .unwrap_or_default();
         let keep = 200usize.saturating_sub(ext.chars().count());
         let stem: String = cleaned.chars().take(keep).collect();
+        let stem = stem.trim_end_matches([' ', '.']).to_string();
+        let stem = if stem.is_empty() { "content".to_string() } else { stem };
         cleaned = format!("{stem}{ext}");
     }
     if !is_safe_component(&cleaned) {

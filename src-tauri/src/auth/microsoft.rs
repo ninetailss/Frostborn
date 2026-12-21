@@ -63,6 +63,18 @@ pub struct PendingMicrosoftFlow {
     pub interval: u64,
     pub expires_at: Instant,
     pub cancelled: CancellationToken,
+    /// Токен уже получен и идёт цепочка Xbox → Minecraft: повторные poll не запускают её заново.
+    pub granting: bool,
+}
+
+/// Удаляет просроченные потоки (кроме `keep_id`), чтобы карта не росла и не держала секреты.
+fn prune_expired_flows(state: &AppState, keep_id: Option<&str>) {
+    let now = Instant::now();
+    let mut flows = state
+        .microsoft_flows
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    flows.retain(|id, flow| Some(id.as_str()) == keep_id || flow.expires_at > now);
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -594,9 +606,14 @@ fn token_needs_refresh(tokens: &MicrosoftTokens) -> bool {
 
 async fn refresh_account_inner(
     state: &AppState,
-    mut account: Account,
+    account: Account,
     force: bool,
 ) -> Result<Account, AppError> {
+    // Per-account мьютекс + перечитывание актуального аккаунта под ним:
+    // параллельный refresh (запуск + кнопка «Обновить») не тратит ротированный refresh_token дважды.
+    let lock = state.account_refresh_lock(&account.id);
+    let _refresh_guard = lock.lock().await;
+    let mut account = accounts::load_account(state, &account.id).await?;
     if account.needs_reauth {
         return Err(AppError::coded(
             "AUTH_REAUTH_REQUIRED",
@@ -660,12 +677,14 @@ pub async fn begin_microsoft_login(state: &AppState) -> Result<MicrosoftFlowDto,
     let endpoints = MicrosoftEndpoints::default();
     let response = request_device_code(&state.http, &endpoints, &client_id).await?;
     let flow_id = Uuid::new_v4().to_string();
+    prune_expired_flows(state, None);
     let flow = PendingMicrosoftFlow {
         client_id,
         device_code: response.device_code.clone(),
         interval: response.interval.max(1),
         expires_at: Instant::now() + std::time::Duration::from_secs(response.expires_in.max(1)),
         cancelled: CancellationToken::new(),
+        granting: false,
     };
     state
         .microsoft_flows
@@ -695,7 +714,8 @@ fn remove_flow(state: &AppState, flow_id: &str) -> Option<PendingMicrosoftFlow> 
 }
 
 pub async fn poll_microsoft_login(state: &AppState, flow_id: &str) -> Result<MicrosoftPollDto, AppError> {
-    let (client_id, device_code, cancelled, expired) = {
+    prune_expired_flows(state, Some(flow_id));
+    let (client_id, device_code, cancelled, expired, granting) = {
         let flows = state
             .microsoft_flows
             .lock()
@@ -711,8 +731,17 @@ pub async fn poll_microsoft_login(state: &AppState, flow_id: &str) -> Result<Mic
             flow.device_code.clone(),
             flow.cancelled.clone(),
             Instant::now() >= flow.expires_at,
+            flow.granting,
         )
     };
+    if granting {
+        // Цепочка Xbox → Minecraft уже выполняется другим poll-вызовом.
+        return Ok(MicrosoftPollDto {
+            status: "pending".to_string(),
+            interval: None,
+            accounts: None,
+        });
+    }
     if cancelled.is_cancelled() {
         remove_flow(state, flow_id);
         return Err(AppError::coded("AUTH_CANCELLED", "Вход через Microsoft отменён."));
@@ -767,28 +796,58 @@ pub async fn poll_microsoft_login(state: &AppState, flow_id: &str) -> Result<Mic
             ))
         }
         DeviceTokenPoll::Granted(token) => {
-            remove_flow(state, flow_id);
-            // Повторная проверка отмены: пользователь мог нажать «Отменить» во время запроса.
-            if cancelled.is_cancelled() {
-                return Err(AppError::coded("AUTH_CANCELLED", "Вход через Microsoft отменён."));
+            // Поток остаётся в карте до конца цепочки: cancel во время обмена токенами должен работать.
+            {
+                let mut flows = state
+                    .microsoft_flows
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match flows.get_mut(flow_id) {
+                    Some(flow) if !flow.granting => flow.granting = true,
+                    Some(_) => {
+                        return Ok(MicrosoftPollDto {
+                            status: "pending".to_string(),
+                            interval: None,
+                            accounts: None,
+                        });
+                    }
+                    None => {
+                        return Err(AppError::coded(
+                            "AUTH_FLOW_NOT_FOUND",
+                            "Сессия входа Microsoft не найдена. Начните вход заново.",
+                        ));
+                    }
+                }
             }
-            let refresh_token = token.refresh_token.filter(|value| !value.is_empty()).ok_or_else(|| {
-                AppError::coded(
-                    "AUTH_INVALID_RESPONSE",
-                    "Microsoft не вернул refresh_token. Проверьте scope offline_access.",
+            let result: Result<AccountsView, AppError> = async {
+                if cancelled.is_cancelled() {
+                    return Err(AppError::coded("AUTH_CANCELLED", "Вход через Microsoft отменён."));
+                }
+                let refresh_token = token.refresh_token.filter(|value| !value.is_empty()).ok_or_else(|| {
+                    AppError::coded(
+                        "AUTH_INVALID_RESPONSE",
+                        "Microsoft не вернул refresh_token. Проверьте scope offline_access.",
+                    )
+                })?;
+                let (profile, tokens) = login_with_xbox_token(&state.http, &endpoints, &token.access_token, refresh_token).await?;
+                // Повторная проверка отмены прямо перед сохранением аккаунта.
+                if cancelled.is_cancelled() {
+                    return Err(AppError::coded("AUTH_CANCELLED", "Вход через Microsoft отменён."));
+                }
+                accounts::save_oauth_account(
+                    state,
+                    AccountType::Microsoft,
+                    profile.name,
+                    profile.uuid,
+                    profile.skin_url,
+                    Some(tokens),
+                    None,
                 )
-            })?;
-            let (profile, tokens) = login_with_xbox_token(&state.http, &endpoints, &token.access_token, refresh_token).await?;
-            let accounts = accounts::save_oauth_account(
-                state,
-                AccountType::Microsoft,
-                profile.name,
-                profile.uuid,
-                profile.skin_url,
-                Some(tokens),
-                None,
-            )
-            .await?;
+                .await
+            }
+            .await;
+            remove_flow(state, flow_id);
+            let accounts = result?;
             Ok(MicrosoftPollDto {
                 status: "complete".to_string(),
                 interval: None,

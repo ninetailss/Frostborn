@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::auth::accounts;
 use crate::core::config::JvmPreset;
@@ -66,6 +66,8 @@ pub struct GameSession {
     pub finished_at: Option<String>,
     pub buffer: Arc<Mutex<ConsoleBuffer>>,
     pub child: Arc<tokio::sync::Mutex<Option<Child>>>,
+    /// PID процесса Java — для гарантированного завершения при выходе из приложения.
+    pub pid: Option<u32>,
     guard: Option<OwnedMutexGuard<()>>,
     pub crash_analysis: Option<CrashAnalysis>,
 }
@@ -137,6 +139,8 @@ impl SessionHub {
             .unwrap_or(false)
     }
 
+    /// Завершает сессию и возвращает блокировку сборки: вызывающий держит её до конца
+    /// обновления статистики, чтобы не потерять параллельные изменения `instance.json`.
     pub fn finish(
         &self,
         session_id: &str,
@@ -144,7 +148,7 @@ impl SessionHub {
         stopped_by_user: bool,
         analysis: Option<CrashAnalysis>,
         finished_at: String,
-    ) -> Option<uuid::Uuid> {
+    ) -> Option<(uuid::Uuid, Option<OwnedMutexGuard<()>>)> {
         let mut guard = self.lock();
         let session = guard
             .as_mut()
@@ -154,8 +158,9 @@ impl SessionHub {
         session.stopped_by_user = stopped_by_user;
         session.finished_at = Some(finished_at);
         session.crash_analysis = analysis;
-        session.guard = None;
-        Some(session.instance_id)
+        let instance_id = session.instance_id;
+        let instance_guard = session.guard.take();
+        Some((instance_id, instance_guard))
     }
 
     pub fn history_for(&self, instance_id: &uuid::Uuid) -> ConsoleHistoryDto {
@@ -186,6 +191,7 @@ impl SessionHub {
     }
 
     /// Синхронно завершает дочерний процесс игры при выходе из приложения.
+    /// Помимо `try_lock` использует PID: `wait_for_game_exit` периодически держит мьютекс child.
     pub fn force_kill_all_sync(&self) {
         let mut guard = self.lock();
         if let Some(session) = guard.as_mut() {
@@ -196,8 +202,32 @@ impl SessionHub {
                         let _ = child.start_kill();
                     }
                 }
+                if let Some(pid) = session.pid {
+                    kill_pid_force(pid);
+                }
             }
         }
+    }
+}
+
+fn kill_pid_force(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
     }
 }
 
@@ -272,6 +302,7 @@ fn flush_log_batch(
 
 async fn update_instance_after_game(
     paths: &AppPaths,
+    instances_lock: &AsyncMutex<()>,
     instance_id: &uuid::Uuid,
     exit_code: Option<i32>,
     finished_at: &str,
@@ -279,6 +310,8 @@ async fn update_instance_after_game(
     elapsed_seconds: u64,
     crash_category: Option<String>,
 ) -> Result<(), AppError> {
+    // Сериализуем read-modify-write с update_instance/delete_instance/созданием сборок.
+    let _instances_guard = instances_lock.lock().await;
     let path = paths
         .instance_dir(&instance_id.to_string())?
         .join("instance.json");
@@ -304,6 +337,7 @@ struct WaiterResources {
     hub: Arc<SessionHub>,
     events: Arc<dyn EventSink>,
     paths: AppPaths,
+    instances_lock: Arc<AsyncMutex<()>>,
     instance_id: uuid::Uuid,
     mc_version: String,
     game_dir: PathBuf,
@@ -373,12 +407,20 @@ async fn wait_for_game_exit(res: WaiterResources) {
         .unwrap_or_default()
         .as_secs();
 
-    res.hub.finish(
+    let finished = res.hub.finish(
         &res.session_id,
         exit_code,
         stopped_by_user,
         analysis.clone(),
         finished_at.clone(),
+    );
+    // Держим блокировку сборки до завершения записи статистики (не теряем параллельные правки).
+    let _instance_guard = finished.and_then(|(_, guard)| guard);
+    tracing::info!(
+        session_id = %res.session_id,
+        exit_code = ?exit_code,
+        stopped_by_user,
+        "Игровая сессия завершена"
     );
     let instance_id_text = res.instance_id.to_string();
     let state_name = if stopped_by_user || exit_code == Some(0) {
@@ -398,6 +440,7 @@ async fn wait_for_game_exit(res: WaiterResources) {
     );
     let _ = update_instance_after_game(
         &res.paths,
+        &res.instances_lock,
         &res.instance_id,
         exit_code,
         &finished_at,
@@ -409,6 +452,32 @@ async fn wait_for_game_exit(res: WaiterResources) {
     res.events.data_changed(entities::INSTANCES, Some(&instance_id_text));
 }
 
+/// Запоминает аккаунт, с которым запускалась сборка (`last_account_id` из PROJECT_PLAN §5).
+async fn persist_last_account(
+    state: &AppState,
+    instance: &Instance,
+    account_id: &str,
+) -> Result<(), AppError> {
+    if instance.last_account_id.as_deref() == Some(account_id) {
+        return Ok(());
+    }
+    let _instances_guard = state.instances_lock.lock().await;
+    let path = state
+        .paths
+        .instance_dir(&instance.id)?
+        .join("instance.json");
+    let bytes = tokio::fs::read(&path).await.map_err(|err| {
+        AppError::storage_io("Не удалось прочитать instance.json сборки.", Some(err.to_string()))
+    })?;
+    let mut stored: Instance = serde_json::from_slice(&bytes).map_err(|err| {
+        AppError::storage_io("instance.json сборки повреждён.", Some(err.to_string()))
+    })?;
+    stored.last_account_id = Some(account_id.to_string());
+    storage::write_json(&path, &stored, false).map_err(|err| {
+        AppError::storage_io("Не удалось сохранить привязку аккаунта к сборке.", Some(err.to_string()))
+    })
+}
+
 async fn launch_prepare(
     state: &AppState,
     instance: Instance,
@@ -417,9 +486,19 @@ async fn launch_prepare(
 ) -> Result<LaunchStartedDto, AppError> {
     let instance_uuid = parse_instance_id(&instance.id)?;
     let account = accounts::resolve_launch_account(state, instance.last_account_id.as_deref()).await?;
+    persist_last_account(state, &instance, &account.account_id).await?;
+
+    // Загрузчик (если выбран) устанавливается и сливается с Vanilla до подбора Java и проверки файлов.
+    let instance = crate::minecraft::loaders::ensure_loader_for_launch(state, instance, &reporter).await?;
 
     reporter.set_stage("preparing", Some("Подбор Java…"));
-    let runtime = java::ensure_runtime_for_instance(state, &instance, None).await?;
+    let resolved = resolve_for_instance(state, &instance).await?;
+    let resolved_java_major = resolved
+        .json
+        .java_version
+        .as_ref()
+        .and_then(|info| info.major_version);
+    let runtime = java::ensure_runtime_for_resolved(state, &instance, resolved_java_major, None).await?;
     if instance.jvm.preset == JvmPreset::Zgc && runtime.major < 21 {
         return Err(AppError::coded(
             "JAVA_UNSUPPORTED",
@@ -427,13 +506,9 @@ async fn launch_prepare(
         ));
     }
 
-    // Загрузчик (если выбран) устанавливается и сливается с Vanilla до проверки файлов.
-    let instance = crate::minecraft::loaders::ensure_loader_for_launch(state, instance, &reporter).await?;
-
     reporter.set_stage("preparing", Some("Проверка файлов Minecraft…"));
     ensure_files(state, &instance, &reporter).await?;
 
-    let resolved = resolve_for_instance(state, &instance).await?;
     let game_dir = game_dir_for_instance(&state.paths, &instance.id)?;
     let files_ctx = RuleContext::current(BTreeMap::new());
     let file_plan = plan_files(&resolved.json, &game_dir, &files_ctx)?;
@@ -526,6 +601,7 @@ async fn launch_prepare(
             err.to_string(),
         )
     })?;
+    let child_pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -583,6 +659,7 @@ async fn launch_prepare(
         finished_at: None,
         buffer: buffer.clone(),
         child: child_arc.clone(),
+        pid: child_pid,
         guard: Some(guard),
         crash_analysis: None,
     };
@@ -608,6 +685,7 @@ async fn launch_prepare(
         hub: state.session_hub.clone(),
         events: state.events.clone(),
         paths: state.paths.clone(),
+        instances_lock: state.instances_lock.clone(),
         instance_id: instance_uuid,
         mc_version: instance.minecraft_version.clone(),
         game_dir,
@@ -631,6 +709,7 @@ pub async fn launch_instance(
     state: &AppState,
     instance_id: &str,
 ) -> Result<LaunchStartedDto, AppError> {
+    tracing::info!(instance_id, "Запрос запуска сборки");
     let _launch_guard = state.launch_lock.lock().await;
     let uuid = parse_instance_id(instance_id)?;
     if state.session_hub.active_instance().is_some() {
@@ -645,8 +724,12 @@ pub async fn launch_instance(
     let (task_id, reporter) = begin_task(state, None, "launch", &label)?;
     let result = launch_prepare(state, instance, guard, reporter.clone()).await;
     match &result {
-        Ok(_) => reporter.finish_ok(Some("Игра запущена.")),
+        Ok(started) => {
+            tracing::info!(instance_id, session_id = %started.session_id, "Игровая сессия запущена");
+            reporter.finish_ok(Some("Игра запущена."));
+        }
         Err(err) => {
+            tracing::warn!(instance_id, code = err.code(), error = %err, "Не удалось запустить сборку");
             if err.code() == "TASK_CANCELLED" {
                 reporter.finish_cancelled();
             } else {
@@ -660,6 +743,7 @@ pub async fn launch_instance(
 
 /// Останавливает запущенную игру (принудительно завершает процесс Java).
 pub async fn stop_instance(state: &AppState, instance_id: &str) -> Result<(), AppError> {
+    tracing::info!(instance_id, "Запрос остановки игры");
     let uuid = parse_instance_id(instance_id)?;
     let child_arc = state.session_hub.mark_stopped(&uuid).ok_or_else(|| {
         AppError::coded("GAME_NOT_RUNNING", "Игра для этой сборки сейчас не запущена.")
@@ -695,6 +779,7 @@ mod tests {
             finished_at: None,
             buffer,
             child: Arc::new(tokio::sync::Mutex::new(None)),
+            pid: None,
             guard: None,
             crash_analysis: None,
         })
@@ -704,7 +789,9 @@ mod tests {
         let history = hub.history_for(&instance_id);
         assert_eq!(history.lines.len(), 1);
         assert!(history.session.as_ref().is_some_and(|session| session.running));
-        let stopped = hub.finish(&session_id, Some(0), false, None, now_rfc3339());
+        let stopped = hub
+            .finish(&session_id, Some(0), false, None, now_rfc3339())
+            .map(|(instance_id, _guard)| instance_id);
         assert_eq!(stopped, Some(instance_id));
         assert!(!hub.is_running(&instance_id));
         let history = hub.history_for(&instance_id);
@@ -721,6 +808,7 @@ mod tests {
             finished_at: None,
             buffer: buffer2,
             child: Arc::new(tokio::sync::Mutex::new(None)),
+            pid: None,
             guard: None,
             crash_analysis: None,
         })

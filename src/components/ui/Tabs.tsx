@@ -16,10 +16,35 @@ export interface TabsProps<T extends string> {
   value: T;
   onChange: (value: T) => void;
   ariaLabel: string;
+  /** Базовый префикс id для связки вкладок и панелей (`tabIds`/`tabPanelProps`). */
+  idBase?: string;
   className?: string;
 }
 
-export function Tabs<T extends string>({ tabs, value, onChange, ariaLabel, className }: TabsProps<T>) {
+/** Возвращает id вкладки и её панели для `aria-controls` / `aria-labelledby`. */
+export function tabIds(base: string, value: string): { tab: string; panel: string } {
+  return { tab: `${base}-tab-${value}`, panel: `${base}-panel-${value}` };
+}
+
+/** ARIA-атрибуты панели, связанной с активной вкладкой. */
+export function tabPanelProps(base: string, value: string) {
+  const ids = tabIds(base, value);
+  return {
+    role: "tabpanel" as const,
+    id: ids.panel,
+    "aria-labelledby": ids.tab,
+    tabIndex: 0,
+  };
+}
+
+export function Tabs<T extends string>({
+  tabs,
+  value,
+  onChange,
+  ariaLabel,
+  idBase,
+  className,
+}: TabsProps<T>) {
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "Home" && event.key !== "End") {
       return;
@@ -54,18 +79,21 @@ export function Tabs<T extends string>({ tabs, value, onChange, ariaLabel, class
       {tabs.map((tab) => {
         const active = tab.value === value;
         const Icon = tab.icon;
+        const ids = idBase ? tabIds(idBase, tab.value) : undefined;
         return (
           <button
             key={tab.value}
             type="button"
             role="tab"
+            id={ids?.tab}
+            aria-controls={ids?.panel}
             data-value={tab.value}
             aria-selected={active}
             disabled={tab.disabled}
             tabIndex={active ? 0 : -1}
             onClick={() => onChange(tab.value)}
             className={cn(
-              "relative inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-t-lg px-3.5 pb-3 pt-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-40",
+              "relative inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-t-lg px-4 pb-3 pt-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 disabled:cursor-not-allowed disabled:opacity-40",
               active ? "text-sky-300" : "text-frost-muted hover:text-frost-text",
             )}
           >

@@ -22,7 +22,7 @@ export function TableHeader({ className, ...rest }: HTMLAttributes<HTMLTableSect
   return (
     <thead
       className={cn(
-        "bg-frost-sidebar/60 text-[11px] font-medium uppercase tracking-wider text-frost-muted",
+        "bg-frost-sidebar/60 text-xs font-medium uppercase tracking-wider text-frost-muted",
         className,
       )}
       {...rest}

@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -5,6 +6,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
@@ -16,6 +18,11 @@ use crate::state::AppState;
 
 pub const DOWNLOAD_TIMEOUT_SECONDS: u64 = 600;
 pub const URL_WAIT_TIMEOUT_SECONDS: u64 = 45;
+const CLOUDFLARED_RELEASE_API: &str =
+    "https://api.github.com/repos/cloudflare/cloudflared/releases/latest";
+const CLOUDFLARED_GITHUB_PREFIX: &str = "https://github.com/cloudflare/cloudflared/releases/download/";
+const MAX_CLOUDFLARED_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CLOUDFLARED_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 
 pub fn cloudflared_binary_name() -> &'static str {
     if cfg!(windows) {
@@ -62,8 +69,77 @@ fn cloudflared_asset(os: &str, arch: &str) -> Result<(String, bool), AppError> {
     Ok((asset, tgz))
 }
 
-fn download_url_for(asset: &str) -> String {
-    format!("https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}")
+/// Находит ассет последнего релиза cloudflared и его SHA-256 из digest GitHub Releases API.
+/// Без подтверждённой контрольной суммы загрузка и запуск бинарника запрещены (fail-closed).
+async fn resolve_release_asset(
+    http: &reqwest::Client,
+    asset_name: &str,
+) -> Result<(String, String), AppError> {
+    let response = http
+        .get(CLOUDFLARED_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|err| {
+            AppError::coded_details(
+                "P2P_TUNNEL_FAILED",
+                "Не удалось получить информацию о релизе cloudflared с GitHub.",
+                err.to_string(),
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AppError::coded_details(
+            "P2P_TUNNEL_FAILED",
+            format!("GitHub API вернул ошибку {} при проверке релиза cloudflared.", status.as_u16()),
+            CLOUDFLARED_RELEASE_API,
+        ));
+    }
+    let value: serde_json::Value = response.json().await.map_err(|err| {
+        AppError::coded_details(
+            "P2P_TUNNEL_FAILED",
+            "GitHub API вернул некорректное описание релиза cloudflared.",
+            err.to_string(),
+        )
+    })?;
+    let asset = value
+        .get("assets")
+        .and_then(|assets| assets.as_array())
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|item| item.get("name").and_then(|name| name.as_str()) == Some(asset_name))
+        })
+        .ok_or_else(|| {
+            AppError::coded(
+                "P2P_TUNNEL_FAILED",
+                format!("В последнем релизе cloudflared не найден файл {asset_name}."),
+            )
+        })?;
+    let url = asset
+        .get("browser_download_url")
+        .and_then(|url| url.as_str())
+        .filter(|url| url.starts_with(CLOUDFLARED_GITHUB_PREFIX))
+        .ok_or_else(|| {
+            AppError::coded(
+                "P2P_TUNNEL_FAILED",
+                "Релиз cloudflared содержит неожиданный URL загрузки.",
+            )
+        })?;
+    let digest = asset
+        .get("digest")
+        .and_then(|digest| digest.as_str())
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .map(str::trim)
+        .filter(|digest| digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            AppError::coded(
+                "P2P_TUNNEL_FAILED",
+                "GitHub не вернул SHA-256 для cloudflared. Загрузка остановлена для безопасности.",
+            )
+        })?;
+    Ok((url.to_string(), digest.to_ascii_lowercase()))
 }
 
 pub fn cloudflared_args(local_port: u16) -> Vec<String> {
@@ -155,9 +231,16 @@ fn extract_tgz_binary_sync(archive_path: &Path, output_path: &Path) -> Result<()
         let mut out = std::fs::File::create(output_path).map_err(|err| {
             AppError::coded_details("P2P_TUNNEL_FAILED", "Не удалось создать файл cloudflared.", err.to_string())
         })?;
-        std::io::copy(&mut entry, &mut out).map_err(|err| {
+        let mut limited = (&mut entry).take(MAX_CLOUDFLARED_ENTRY_BYTES + 1);
+        let copied = std::io::copy(&mut limited, &mut out).map_err(|err| {
             AppError::coded_details("P2P_TUNNEL_FAILED", "Не удалось распаковать cloudflared.", err.to_string())
         })?;
+        if copied > MAX_CLOUDFLARED_ENTRY_BYTES {
+            return Err(AppError::coded(
+                "P2P_TUNNEL_FAILED",
+                "Исполняемый файл в архиве cloudflared превысил допустимый размер.",
+            ));
+        }
         return Ok(());
     }
     Err(AppError::coded(
@@ -172,7 +255,7 @@ async fn download_cloudflared(
     reporter: Option<&TaskReporter>,
 ) -> Result<(), AppError> {
     let (asset, is_tgz) = cloudflared_asset(std::env::consts::OS, std::env::consts::ARCH)?;
-    let url = download_url_for(&asset);
+    let (url, expected_sha256) = resolve_release_asset(&state.http, &asset).await?;
     let tools_dir = state.paths.tools_dir.clone();
     tokio::fs::create_dir_all(&tools_dir).await.map_err(|err| {
         AppError::storage_io("Не удалось создать каталог tools.", Some(err.to_string()))
@@ -218,6 +301,7 @@ async fn download_cloudflared(
         })?;
         let mut stream = response.bytes_stream();
         let mut written = 0u64;
+        let mut hasher = Sha256::new();
         while let Some(chunk) = stream.next().await {
             if let Some(rep) = reporter {
                 rep.check_cancelled()?;
@@ -229,6 +313,13 @@ async fn download_cloudflared(
                     err.to_string(),
                 )
             })?;
+            let next_written = written.saturating_add(bytes.len() as u64);
+            if next_written > MAX_CLOUDFLARED_DOWNLOAD_BYTES {
+                return Err(AppError::coded(
+                    "P2P_TUNNEL_FAILED",
+                    "Загрузка cloudflared превысила допустимый размер.",
+                ));
+            }
             file.write_all(&bytes).await.map_err(|err| {
                 AppError::coded_details(
                     "P2P_TUNNEL_FAILED",
@@ -236,7 +327,8 @@ async fn download_cloudflared(
                     err.to_string(),
                 )
             })?;
-            written += bytes.len() as u64;
+            hasher.update(&bytes);
+            written = next_written;
             if let Some(rep) = reporter {
                 rep.add_bytes(bytes.len() as u64);
             }
@@ -253,6 +345,18 @@ async fn download_cloudflared(
             return Err(AppError::coded(
                 "P2P_TUNNEL_FAILED",
                 "Скачанный файл cloudflared пуст.",
+            ));
+        }
+        let actual_sha256: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+            return Err(AppError::coded_details(
+                "P2P_TUNNEL_FAILED",
+                "Скачанный cloudflared не прошёл проверку SHA-256. Загрузка отменена.",
+                format!("ожидалось {expected_sha256}, получено {actual_sha256}"),
             ));
         }
         if is_tgz {
@@ -322,27 +426,28 @@ pub async fn ensure_cloudflared(
         }
         match download_cloudflared(state, &target, reporter).await {
             Ok(()) => {
-                last_error = None;
-                break;
+                // Никогда не возвращаем путь к бинарнику, который не запускается.
+                if binary_works(&target).await {
+                    return Ok(target);
+                }
+                last_error = Some(AppError::coded(
+                    "P2P_TUNNEL_FAILED",
+                    "Скачанный cloudflared не запускается (--version завершился ошибкой).",
+                ));
             }
             Err(err) if err.code() == "TASK_CANCELLED" => return Err(err),
-            Err(err) => {
-                last_error = Some(err);
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_millis(1200 * attempt as u64)).await;
-                }
-            }
+            Err(err) => last_error = Some(err),
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_millis(1200 * attempt as u64)).await;
         }
     }
-    if !target.is_file() {
-        return Err(last_error.unwrap_or_else(|| {
-            AppError::coded(
-                "P2P_TUNNEL_FAILED",
-                "Не удалось скачать cloudflared с GitHub Releases после нескольких попыток.",
-            )
-        }));
-    }
-    Ok(target)
+    Err(last_error.unwrap_or_else(|| {
+        AppError::coded(
+            "P2P_TUNNEL_FAILED",
+            "Не удалось скачать cloudflared с GitHub Releases после нескольких попыток.",
+        )
+    }))
 }
 
 async fn terminate_child(mut child: Child, pid: Option<u32>) {
@@ -607,10 +712,9 @@ mod tests {
             ("cloudflared-darwin-arm64.tgz".to_string(), true)
         );
         assert!(cloudflared_asset("freebsd", "x86_64").is_err());
-        assert_eq!(
-            download_url_for("cloudflared-linux-amd64"),
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-        );
+        let (asset, is_tgz) = cloudflared_asset("windows", "x86_64").expect("win");
+        assert_eq!(asset, "cloudflared-windows-amd64.exe");
+        assert!(!is_tgz);
     }
 
     #[tokio::test]

@@ -190,10 +190,13 @@ async fn dependency_already_installed(
     relative_dir: &str,
     version: &CatalogVersion,
 ) -> bool {
-    if index
-        .iter()
-        .any(|entry| entry.source == version.source && entry.project_id == version.project_id)
-    {
+    // Доверяем индексу только если файл действительно существует на диске.
+    if index.iter().any(|entry| {
+        entry.source == version.source
+            && entry.project_id == version.project_id
+            && entry.relative_dir == relative_dir
+            && game_dir.join(relative_dir).join(&entry.file_name).is_file()
+    }) {
         return true;
     }
     if let Some(sha1) = &version.file.sha1 {
@@ -392,6 +395,19 @@ pub(crate) fn staging_dir_for(game_dir: &Path, task_id: &str) -> PathBuf {
         .join(stage_segment(task_id))
 }
 
+/// Откат частично применённой установки: удаляет перенесённые новые файлы и возвращает старые из backup.
+async fn rollback_moves(moved_new: &mut Vec<PathBuf>, backups: &mut Vec<(PathBuf, PathBuf)>) {
+    for path in moved_new.drain(..) {
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    for (original, backup) in backups.drain(..).rev() {
+        if let Some(parent) = original.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let _ = tokio::fs::rename(&backup, &original).await;
+    }
+}
+
 /// Скачивает цели в staging, проверяет хеши/размеры, переносит в целевые каталоги и обновляет индекс.
 pub(crate) async fn install_targets(
     state: &AppState,
@@ -461,16 +477,22 @@ pub(crate) async fn install_targets(
             prepared.push((target.clone(), staged, sha1));
         }
 
-        let mut moved: Vec<(ResolvedTarget, PathBuf, String)> = Vec::new();
-        for (target, staged, sha1) in prepared {
+        // Транзакционное применение: старые файлы не удаляются, а уводятся в backup внутри staging;
+        // при ошибке переноса или сохранения индекса все изменения откатываются.
+        let backup_dir = staging_dir.join(".backup");
+        let mut moved_new: Vec<PathBuf> = Vec::new();
+        let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut prepared_targets_meta: Vec<(ResolvedTarget, String)> = Vec::new();
+        for (target, staged, _sha1) in prepared {
             let target_dir = game_dir.join(&target.relative_dir);
-            tokio::fs::create_dir_all(&target_dir).await.map_err(|err| {
-                AppError::storage_io(
+            if let Err(err) = tokio::fs::create_dir_all(&target_dir).await {
+                rollback_moves(&mut moved_new, &mut backups).await;
+                return Err(AppError::storage_io(
                     "Не удалось создать целевой каталог контента.",
                     Some(err.to_string()),
-                )
-            })?;
-            // Удаляем старый файл этого же проекта, если имя изменилось (обновление/переустановка).
+                ));
+            }
+            // Старый файл этого же проекта (если имя изменилось) + существующий dest — в backup.
             let old_entries: Vec<ContentIndexEntry> = index
                 .iter()
                 .filter(|entry| {
@@ -481,38 +503,66 @@ pub(crate) async fn install_targets(
                 })
                 .cloned()
                 .collect();
+            let dest = target_dir.join(&target.dest_file_name);
+            let mut to_backup: Vec<PathBuf> = Vec::new();
             for old in &old_entries {
                 if crate::catalog::is_safe_component(&old.file_name) {
                     let old_path = target_dir.join(&old.file_name);
-                    if old_path.is_file() {
-                        let _ = tokio::fs::remove_file(&old_path).await;
+                    if old_path.is_file() && old_path != dest {
+                        to_backup.push(old_path);
                     }
                 }
             }
-            index.retain(|entry| {
-                !(entry.relative_dir == target.relative_dir
-                    && entry.source == target.version.source
-                    && entry.project_id == target.version.project_id)
-            });
-            let dest = target_dir.join(&target.dest_file_name);
             if dest.exists() {
-                let _ = tokio::fs::remove_file(&dest).await;
+                to_backup.push(dest.clone());
+            }
+            let mut backup_failed: Option<AppError> = None;
+            for source_path in to_backup {
+                let Some(file_name) = source_path.file_name() else {
+                    continue;
+                };
+                let backup_path = backup_dir.join(&target.relative_dir).join(file_name);
+                if let Some(parent) = backup_path.parent() {
+                    if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                        backup_failed = Some(AppError::storage_io(
+                            "Не удалось подготовить резервную копию заменяемого файла.",
+                            Some(err.to_string()),
+                        ));
+                        break;
+                    }
+                }
+                if let Err(err) = tokio::fs::rename(&source_path, &backup_path).await {
+                    backup_failed = Some(AppError::storage_io(
+                        "Не удалось подготовить заменяемый файл к обновлению.",
+                        Some(format!("{}: {err}", source_path.display())),
+                    ));
+                    break;
+                }
+                backups.push((source_path, backup_path));
+            }
+            if let Some(err) = backup_failed {
+                rollback_moves(&mut moved_new, &mut backups).await;
+                return Err(err);
             }
             if let Err(err) = tokio::fs::rename(&staged, &dest).await {
-                for (_, moved_path, _) in &moved {
-                    let _ = tokio::fs::remove_file(moved_path).await;
-                }
+                rollback_moves(&mut moved_new, &mut backups).await;
                 return Err(AppError::storage_io(
                     "Не удалось перенести скачанный файл в каталог сборки.",
                     Some(format!("{}: {err}", dest.display())),
                 ));
             }
-            moved.push((target, dest, sha1));
+            moved_new.push(dest);
+            index.retain(|entry| {
+                !(entry.relative_dir == target.relative_dir
+                    && entry.source == target.version.source
+                    && entry.project_id == target.version.project_id)
+            });
+            prepared_targets_meta.push((target, _sha1));
         }
 
         let installed_at = now_rfc3339();
         let mut installed_names = Vec::new();
-        for (target, dest, sha1) in moved {
+        for (target, sha1) in &prepared_targets_meta {
             upsert_index_entry(
                 index,
                 ContentIndexEntry {
@@ -522,14 +572,16 @@ pub(crate) async fn install_targets(
                     project_id: target.version.project_id.clone(),
                     version_id: target.version.id.clone(),
                     version_number: target.version.version_number.clone(),
-                    sha1,
+                    sha1: sha1.clone(),
                     installed_at: installed_at.clone(),
                 },
             );
             installed_names.push(format!("{}/{}", target.relative_dir, target.dest_file_name));
-            let _ = dest;
         }
-        save_content_index(game_dir, index)?;
+        if let Err(err) = save_content_index(game_dir, index) {
+            rollback_moves(&mut moved_new, &mut backups).await;
+            return Err(err);
+        }
         Ok(installed_names)
     }
     .await;

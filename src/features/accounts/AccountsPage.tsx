@@ -63,6 +63,8 @@ export function AccountsPage() {
   const accounts = resource.data?.accounts ?? [];
   const activeAccount = findActiveAccount(resource.data);
   const config = configResource.data;
+  const configUnknown = config === null;
+  const configChecking = configUnknown && configResource.loading;
   const microsoftNeedsSetup =
     config !== null && config.microsoftClientId.trim().length === 0;
   const elybyNeedsSetup =
@@ -173,6 +175,16 @@ export function AccountsPage() {
     }
   };
 
+  const restartElybyLogin = async () => {
+    if (elyFlow) {
+      await api.cancelElybyLogin(elyFlow.flowId).catch(() => undefined);
+      setElyFlow(null);
+    }
+    if (!providerBusy) {
+      await startElybyLogin();
+    }
+  };
+
   const handleLoginComplete = (view: AccountsView, provider: "Microsoft" | "Ely.by") => {
     resource.setData(view);
     setMsFlow(null);
@@ -193,7 +205,7 @@ export function AccountsPage() {
     try {
       const view = await api.refreshAccount(account.id);
       resource.setData(view);
-      const refreshed = findActiveAccount(view);
+      const refreshed = view.accounts.find((item) => item.id === account.id);
       push({
         tone: "success",
         title: "Профиль обновлён",
@@ -257,7 +269,7 @@ export function AccountsPage() {
                   <h2 className="text-base font-semibold leading-6 tracking-tight text-frost-text">
                     Сохранённые аккаунты
                   </h2>
-                  <p className="mt-0.5 text-[13px] text-frost-muted">
+                  <p className="mt-0.5 text-sm text-frost-muted">
                     {accounts.length} {pluralize(accounts.length, ["аккаунт", "аккаунта", "аккаунтов"])}
                   </p>
                 </div>
@@ -278,13 +290,13 @@ export function AccountsPage() {
                 <TableBody>
                   {accounts.map((account) => (
                     <TableRow key={account.id}>
-                      <TableCell className="px-5 py-3.5">
+                      <TableCell className="px-5 py-4">
                         <div className="flex items-center gap-3">
                           <div
                             className={cn(
                               "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border text-sm font-semibold",
                               account.active
-                                ? "border-sky-400/25 bg-sky-400/10 text-sky-200"
+                                ? "border-sky-400/25 bg-sky-400/10 text-sky-300"
                                 : "border-slate-800/80 bg-frost-bg/50 text-frost-muted",
                             )}
                             aria-hidden="true"
@@ -295,18 +307,18 @@ export function AccountsPage() {
                             <div className="truncate text-sm font-medium text-frost-text">
                               {account.username}
                             </div>
-                            <div className="mt-0.5 truncate text-[11px] text-frost-muted">
+                            <div className="mt-0.5 truncate text-xs text-frost-muted">
                               Добавлен {formatDate(account.createdAt)}
                             </div>
                           </div>
                         </div>
                       </TableCell>
-                      <TableCell className="px-5 py-3.5">
+                      <TableCell className="px-5 py-4">
                         <Badge tone={account.type === "offline" ? "neutral" : "accent"}>
                           {accountTypeLabel(account.type)}
                         </Badge>
                       </TableCell>
-                      <TableCell className="px-5 py-3.5">
+                      <TableCell className="px-5 py-4">
                         <div className="flex flex-wrap items-center gap-2">
                           {account.active ? (
                             <Badge tone="success" icon={Check}>
@@ -326,10 +338,10 @@ export function AccountsPage() {
                           {account.needsReauth ? <Badge tone="warning">Войти заново</Badge> : null}
                         </div>
                       </TableCell>
-                      <TableCell className="px-5 py-3.5 text-xs text-frost-muted">
+                      <TableCell className="px-5 py-4 text-xs text-frost-muted">
                         {account.lastUsedAt ? formatDate(account.lastUsedAt) : "Ещё не использовался"}
                       </TableCell>
-                      <TableCell className="px-5 py-3.5">
+                      <TableCell className="px-5 py-4">
                         <div className="flex items-center justify-end gap-1.5">
                           {account.needsReauth && account.type !== "offline" ? (
                             <Button
@@ -405,31 +417,41 @@ export function AccountsPage() {
                 icon={KeyRound}
                 title="Microsoft"
                 description={
-                  microsoftNeedsSetup
-                    ? "Вход не настроен: укажите Microsoft client ID в Общих настройках."
-                    : "Вход через аккаунт Microsoft. Работает на официальных серверах Minecraft."
+                  configUnknown
+                    ? configChecking
+                      ? "Проверяем настройки входа…"
+                      : "Не удалось загрузить настройки входа."
+                    : microsoftNeedsSetup
+                      ? "Вход не настроен: укажите Microsoft client ID в Общих настройках."
+                      : "Вход через аккаунт Microsoft. Работает на официальных серверах Minecraft."
                 }
                 badge={
-                  microsoftNeedsSetup ? (
+                  configUnknown ? (
+                    <Badge tone="neutral">{configChecking ? "Проверка…" : "Настройки не загружены"}</Badge>
+                  ) : microsoftNeedsSetup ? (
                     <Badge tone="warning">Не настроено</Badge>
                   ) : (
-                    <Badge tone="accent">Онлайн</Badge>
+                    <Badge tone="neutral">Готово к входу</Badge>
                   )
                 }
-                buttonLabel={microsoftNeedsSetup ? "Настроить" : "Войти"}
-                buttonIcon={microsoftNeedsSetup ? Settings2 : undefined}
+                buttonLabel={
+                  configUnknown || microsoftNeedsSetup ? "Настроить" : "Войти"
+                }
+                buttonIcon={configUnknown || microsoftNeedsSetup ? Settings2 : undefined}
                 buttonAriaLabel={
-                  microsoftNeedsSetup ? "Открыть настройки входа Microsoft" : "Войти через Microsoft"
+                  configUnknown || microsoftNeedsSetup
+                    ? "Открыть настройки входа Microsoft"
+                    : "Войти через Microsoft"
                 }
                 loading={providerBusy === "microsoft"}
-                disabled={providerBusy !== null}
+                disabled={providerBusy !== null || configChecking}
                 buttonTitle={
-                  microsoftNeedsSetup
+                  configUnknown || microsoftNeedsSetup
                     ? "Указать Microsoft client ID в Общих настройках"
                     : "Войти через Microsoft"
                 }
                 onClick={
-                  microsoftNeedsSetup
+                  configUnknown || microsoftNeedsSetup
                     ? () => navigate("/settings")
                     : () => void startMicrosoftLogin()
                 }
@@ -438,31 +460,39 @@ export function AccountsPage() {
                 icon={Globe2}
                 title="Ely.by"
                 description={
-                  elybyNeedsSetup
-                    ? "Вход не настроен: укажите Client ID и Secret приложения Ely.by в Общих настройках."
-                    : "Вход через аккаунт Ely.by в браузере."
+                  configUnknown
+                    ? configChecking
+                      ? "Проверяем настройки входа…"
+                      : "Не удалось загрузить настройки входа."
+                    : elybyNeedsSetup
+                      ? "Вход не настроен: укажите Client ID и Secret приложения Ely.by в Общих настройках."
+                      : "Вход через аккаунт Ely.by в браузере."
                 }
                 badge={
-                  elybyNeedsSetup ? (
+                  configUnknown ? (
+                    <Badge tone="neutral">{configChecking ? "Проверка…" : "Настройки не загружены"}</Badge>
+                  ) : elybyNeedsSetup ? (
                     <Badge tone="warning">Не настроено</Badge>
                   ) : (
-                    <Badge tone="accent">Онлайн</Badge>
+                    <Badge tone="neutral">Готово к входу</Badge>
                   )
                 }
-                buttonLabel={elybyNeedsSetup ? "Настроить" : "Войти"}
-                buttonIcon={elybyNeedsSetup ? Settings2 : undefined}
+                buttonLabel={configUnknown || elybyNeedsSetup ? "Настроить" : "Войти"}
+                buttonIcon={configUnknown || elybyNeedsSetup ? Settings2 : undefined}
                 buttonAriaLabel={
-                  elybyNeedsSetup ? "Открыть настройки входа Ely.by" : "Войти через Ely.by"
+                  configUnknown || elybyNeedsSetup
+                    ? "Открыть настройки входа Ely.by"
+                    : "Войти через Ely.by"
                 }
                 loading={providerBusy === "elyby"}
-                disabled={providerBusy !== null}
+                disabled={providerBusy !== null || configChecking}
                 buttonTitle={
-                  elybyNeedsSetup
+                  configUnknown || elybyNeedsSetup
                     ? "Указать Client ID и Secret Ely.by в Общих настройках"
                     : "Войти через Ely.by"
                 }
                 onClick={
-                  elybyNeedsSetup
+                  configUnknown || elybyNeedsSetup
                     ? () => navigate("/settings")
                     : () => void startElybyLogin()
                 }
@@ -471,7 +501,7 @@ export function AccountsPage() {
                 icon={UserRound}
                 title="Оффлайн"
                 description="Локальный профиль с любым ником — для одиночной игры и локальных серверов."
-                badge={<Badge tone="success">Локально</Badge>}
+                badge={<Badge tone="neutral">Без сети</Badge>}
                 buttonLabel="Добавить аккаунт"
                 buttonIcon={UserPlus}
                 highlight
@@ -498,6 +528,7 @@ export function AccountsPage() {
         flow={elyFlow}
         onClose={() => setElyFlow(null)}
         onComplete={(view) => handleLoginComplete(view, "Ely.by")}
+        onRetry={() => void restartElybyLogin()}
       />
 
       <ConfirmDialog
@@ -520,7 +551,7 @@ export function AccountsPage() {
         {removeError ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {removeError}
           </div>
@@ -550,17 +581,17 @@ function ActiveAccountCard({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex min-w-0 items-center gap-4">
           <div
-            className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-sky-400/25 bg-sky-400/10 text-xl font-semibold text-sky-200"
+            className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-sky-400/25 bg-sky-400/10 text-xl font-semibold text-sky-300"
             aria-hidden="true"
           >
             {monogram(account.username)}
           </div>
           <div className="min-w-0">
-            <div className="text-[11px] font-medium uppercase tracking-[0.16em] text-frost-muted/70">
+            <div className="text-xs font-medium text-frost-muted">
               Активный аккаунт
             </div>
             <div
-              className="mt-1 flex flex-wrap items-center gap-2.5"
+              className="mt-1 flex flex-wrap items-center gap-2"
             >
               <h2 className="truncate text-xl font-semibold tracking-tight text-frost-text">
                 {account.username}
@@ -572,7 +603,7 @@ function ActiveAccountCard({
             </div>
           </div>
         </div>
-        <div className="flex flex-col items-end gap-2.5 text-right text-xs leading-relaxed text-frost-muted">
+        <div className="flex flex-col items-end gap-2 text-right text-xs leading-relaxed text-frost-muted">
           <div>
             <div>Создан: {formatDate(account.createdAt)}</div>
             <div>
@@ -655,8 +686,8 @@ function ProviderCard({
         </span>
         {badge}
       </div>
-      <h3 className="mt-4 text-[15px] font-semibold tracking-tight text-frost-text">{title}</h3>
-      <p className="mt-1.5 flex-1 text-[13px] leading-relaxed text-frost-muted">{description}</p>
+      <h3 className="mt-4 text-base font-semibold tracking-tight text-frost-text">{title}</h3>
+      <p className="mt-2 flex-1 text-sm leading-relaxed text-frost-muted">{description}</p>
       <Button
         variant={disabled && !loading ? "secondary" : highlight ? "primary" : "secondary"}
         icon={buttonIcon}
@@ -680,7 +711,7 @@ function AccountsSkeleton() {
         <div className="flex items-center gap-4">
           <Skeleton className="h-14 w-14 rounded-2xl" />
           <div className="space-y-2">
-            <Skeleton className="h-3 w-32" />
+            <Skeleton className="h-4 w-42" />
             <Skeleton className="h-6 w-48" />
             <Skeleton className="h-3 w-64 max-w-full" />
           </div>

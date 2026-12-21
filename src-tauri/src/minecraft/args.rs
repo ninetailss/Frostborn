@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use regex::Regex;
 
@@ -108,18 +109,34 @@ fn path_string(path: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn substitute(input: &str, placeholders: &BTreeMap<String, String>) -> String {
-    let Ok(regex) = Regex::new(r"\$\{([^}]+)\}") else {
-        return input.to_string();
-    };
-    regex
-        .replace_all(input, |caps: &regex::Captures| {
-            placeholders
-                .get(&caps[1])
-                .cloned()
-                .unwrap_or_default()
+fn placeholder_regex() -> &'static Regex {
+    static PLACEHOLDER_RE: OnceLock<Regex> = OnceLock::new();
+    PLACEHOLDER_RE.get_or_init(|| Regex::new(r"\$\{([^}]+)\}").expect("корректный regex плейсхолдеров"))
+}
+
+/// Подставляет `${placeholder}` из карты. Неизвестный плейсхолдер — ошибка запуска,
+/// а не тихая пустая строка (иначе профиль версии/лоадера молча ломает аргументы JVM).
+fn substitute(input: &str, placeholders: &BTreeMap<String, String>) -> Result<String, AppError> {
+    let mut missing: Option<String> = None;
+    let replaced = placeholder_regex()
+        .replace_all(input, |caps: &regex::Captures| match placeholders.get(&caps[1]) {
+            Some(value) => value.clone(),
+            None => {
+                if missing.is_none() {
+                    missing = Some(caps[1].to_string());
+                }
+                String::new()
+            }
         })
-        .into_owned()
+        .into_owned();
+    if let Some(name) = missing {
+        return Err(AppError::coded_details(
+            "GAME_LAUNCH_FAILED",
+            format!("Профиль версии содержит неизвестный плейсхолдер ${{{name}}}."),
+            input.to_string(),
+        ));
+    }
+    Ok(replaced)
 }
 
 fn value_strings(value: &ArgumentValue) -> Vec<String> {
@@ -133,24 +150,24 @@ fn evaluate_arguments(
     entries: Option<&Vec<ArgumentEntry>>,
     rule_ctx: &RuleContext,
     placeholders: &BTreeMap<String, String>,
-) -> Vec<String> {
+) -> Result<Vec<String>, AppError> {
     let mut args = Vec::new();
     let Some(entries) = entries else {
-        return args;
+        return Ok(args);
     };
     for entry in entries {
         match entry {
-            ArgumentEntry::Plain(text) => args.push(substitute(text, placeholders)),
+            ArgumentEntry::Plain(text) => args.push(substitute(text, placeholders)?),
             ArgumentEntry::Conditional { rules, value } => {
                 if rules_allow(Some(rules), rule_ctx) {
                     for raw in value_strings(value) {
-                        args.push(substitute(&raw, placeholders));
+                        args.push(substitute(&raw, placeholders)?);
                     }
                 }
             }
         }
     }
-    args
+    Ok(args)
 }
 
 /// Токенизация legacy `minecraftArguments` с поддержкой кавычек.
@@ -302,6 +319,14 @@ pub fn build_launch_plan(
     placeholders.insert("quickPlayMultiplayer".to_string(), quick_join_value);
     placeholders.insert("library_directory".to_string(), path_string(&ctx.game_dir.join("libraries")));
     placeholders.insert("classpath_separator".to_string(), platform.path_separator.clone());
+    // Плейсхолдеры официальных профилей 1.20+: XUID аккаунта Microsoft и clientId лаунчера.
+    placeholders.insert("auth_xuid".to_string(), ctx.account.xuid.clone());
+    placeholders.insert("clientid".to_string(), String::new());
+    // Quick Play-плейсхолдеры нужны только при включённых feature-флагах; в нашей конфигурации
+    // они не активны, но карта должна знать эти имена.
+    placeholders.insert("quickPlayPath".to_string(), String::new());
+    placeholders.insert("quickPlaySingleplayer".to_string(), String::new());
+    placeholders.insert("quickPlayRealms".to_string(), String::new());
 
     let mut features = BTreeMap::new();
     features.insert("has_custom_resolution".to_string(), true);
@@ -328,7 +353,8 @@ pub fn build_launch_plan(
 
     if let Some(arguments) = &version.arguments {
         let mut jvm_args = prefix;
-        let evaluated_jvm = evaluate_arguments(arguments.jvm.as_ref(), &rule_ctx, &placeholders);
+        let evaluated_jvm =
+            evaluate_arguments(arguments.jvm.as_ref(), &rule_ctx, &placeholders)?;
         jvm_args.extend(evaluated_jvm);
         if !jvm_args.iter().any(|arg| arg == "-cp" || arg == "-classpath") {
             jvm_args.push("-cp".to_string());
@@ -337,7 +363,8 @@ pub fn build_launch_plan(
         if !jvm_args.iter().any(|arg| arg.starts_with("-Djava.library.path=")) {
             jvm_args.push(format!("-Djava.library.path={}", path_string(&ctx.natives_dir)));
         }
-        let mut game_args = evaluate_arguments(arguments.game.as_ref(), &rule_ctx, &placeholders);
+        let mut game_args =
+            evaluate_arguments(arguments.game.as_ref(), &rule_ctx, &placeholders)?;
         append_quick_join_if_needed(&mut game_args, ctx);
         apply_window_fallback(&mut game_args, ctx, true);
         Ok(LaunchPlan {
@@ -356,9 +383,10 @@ pub fn build_launch_plan(
         let mut game_args: Vec<String> = split_legacy_arguments(&legacy)
             .into_iter()
             .map(|arg| substitute(&arg, &placeholders))
-            .collect();
+            .collect::<Result<Vec<_>, AppError>>()?;
         append_quick_join_if_needed(&mut game_args, ctx);
-        apply_window_fallback(&mut game_args, ctx, false);
+        // Legacy-версии (1.6+) тоже принимают --width/--height.
+        apply_window_fallback(&mut game_args, ctx, true);
         Ok(LaunchPlan {
             jvm_args,
             main_class,
@@ -405,6 +433,7 @@ mod tests {
             uuid_hex: "5627dd98e6be3c21b8a8e92344183641".to_string(),
             access_token: "token123".to_string(),
             user_type: "legacy".to_string(),
+            xuid: "12345".to_string(),
             authlib_agent: authlib,
         }
     }
@@ -531,7 +560,41 @@ mod tests {
         let joined = plan.game_args.join(" ");
         assert!(joined.contains("--gameDir C:/game/.minecraft"));
         assert!(joined.contains("--server mc.example.org --port 25565"));
-        assert!(!joined.contains("--width"));
+        // Legacy-версии тоже получают разрешение окна.
+        assert!(joined.contains("--width 1280 --height 720"));
+        assert!(!joined.contains("${"));
+    }
+
+    #[test]
+    fn rejects_unknown_placeholder_in_arguments() {
+        let mut version = modern_version();
+        if let Some(args) = version.arguments.as_mut() {
+            if let Some(game) = args.game.as_mut() {
+                game.push(ArgumentEntry::Plain("--mystery".to_string()));
+                game.push(ArgumentEntry::Plain("${unknown_placeholder}".to_string()));
+            }
+        }
+        let error = build_launch_plan(&version, &ctx("1.21.1"), &platform_windows())
+            .expect_err("unknown placeholder must fail launch plan");
+        assert_eq!(error.code(), "GAME_LAUNCH_FAILED");
+        assert!(error.to_string().contains("${unknown_placeholder}"));
+    }
+
+    #[test]
+    fn substitutes_xuid_and_clientid_from_modern_profiles() {
+        let mut version = modern_version();
+        if let Some(args) = version.arguments.as_mut() {
+            if let Some(game) = args.game.as_mut() {
+                game.push(ArgumentEntry::Plain("--clientId".to_string()));
+                game.push(ArgumentEntry::Plain("${clientid}".to_string()));
+                game.push(ArgumentEntry::Plain("--xuid".to_string()));
+                game.push(ArgumentEntry::Plain("${auth_xuid}".to_string()));
+            }
+        }
+        let plan = build_launch_plan(&version, &ctx("1.21.1"), &platform_windows()).expect("plan");
+        let joined = plan.game_args.join(" ");
+        assert!(joined.contains("--xuid 12345"));
+        assert!(joined.contains("--clientId "));
         assert!(!joined.contains("${"));
     }
 

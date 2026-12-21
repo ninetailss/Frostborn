@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   Archive,
@@ -29,6 +29,7 @@ import {
 import { useToast } from "../../components/ui/Toast";
 import { useDataChanged } from "../../hooks/useDataChanged";
 import { useResource } from "../../hooks/useResource";
+import { useUnsavedChangesWarning } from "../../hooks/useUnsavedChangesWarning";
 import { useShellActions } from "../../hooks/useShellActions";
 import { JavaSettingsCard } from "../java/JavaSettingsCard";
 import { archLabel, formatBytes, formatDate, osLabel } from "../../lib/format";
@@ -125,18 +126,6 @@ export function SettingsPage() {
   const [habitConfirm, setHabitConfirm] = useState<"apply" | "clear" | null>(null);
   const [habitError, setHabitError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!data) return;
-    setForm(formFromConfig(data.config));
-    setCfKeyInput("");
-    setClearCfKey(false);
-    setShowCfKey(false);
-    setElySecretInput("");
-    setClearElySecret(false);
-    setShowElySecret(false);
-    setSaveError(null);
-  }, [data]);
-
   const habitInstances = instancesResource.data?.instances ?? [];
   const habitTarget = habitInstances.find((instance) => instance.id === habitTargetId) ?? null;
 
@@ -156,10 +145,33 @@ export function SettingsPage() {
       elySecretInput.trim().length > 0
     );
   }, [form, baseline, clearCfKey, cfKeyInput, clearElySecret, elySecretInput]);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+
+  useUnsavedChangesWarning(dirty);
+
+  // Внешнее обновление конфигурации (data-changed) не должно молча затирать несохранённые правки.
+  useEffect(() => {
+    if (!data || dirtyRef.current) return;
+    setForm(formFromConfig(data.config));
+    setCfKeyInput("");
+    setClearCfKey(false);
+    setShowCfKey(false);
+    setElySecretInput("");
+    setClearElySecret(false);
+    setShowElySecret(false);
+    setSaveError(null);
+  }, [data]);
 
   const patchForm = (updater: (previous: SettingsForm) => SettingsForm) => {
     setForm((previous) => (previous ? updater(previous) : previous));
     if (saveError) setSaveError(null);
+  };
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!dirty || saving) return;
+    void handleSave();
   };
 
   const handleReset = () => {
@@ -180,6 +192,18 @@ export function SettingsPage() {
     const height = parseIntStrict(form.windowHeight);
     if (width === null || height === null) {
       setSaveError("Ширина и высота окна по умолчанию должны быть целыми числами.");
+      return;
+    }
+    if (width < 320 || width > 7680) {
+      setSaveError("Ширина окна по умолчанию должна быть от 320 до 7680 пикселей.");
+      return;
+    }
+    if (height < 240 || height > 4320) {
+      setSaveError("Высота окна по умолчанию должна быть от 240 до 4320 пикселей.");
+      return;
+    }
+    if (!Number.isInteger(form.backups.keepPerWorld) || form.backups.keepPerWorld < 1 || form.backups.keepPerWorld > 100) {
+      setSaveError("Хранить бэкапов на один мир: целое число от 1 до 100.");
       return;
     }
 
@@ -364,7 +388,8 @@ export function SettingsPage() {
         />
       ) : null}
 
-      <div className="grid items-start gap-5 xl:grid-cols-2">
+      <form onSubmit={handleSubmit} noValidate>
+        <div className="grid items-start gap-5 xl:grid-cols-2">
         <div className="space-y-5">
           <Card className="p-5">
             <CardHeader
@@ -380,6 +405,7 @@ export function SettingsPage() {
               >
                 <Input
                   id="settings-ms-client-id"
+                  name="microsoft-client-id"
                   value={form.microsoftClientId}
                   onChange={(event) =>
                     patchForm((previous) => ({
@@ -395,7 +421,7 @@ export function SettingsPage() {
                 />
               </Field>
 
-              <div className="space-y-3 rounded-xl border border-slate-800/75 bg-frost-bg/25 p-3.5">
+              <div className="space-y-3 rounded-xl border border-slate-800/75 bg-frost-bg/25 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-medium text-frost-muted">
                     Приложение Ely.by
@@ -413,6 +439,7 @@ export function SettingsPage() {
                 <Field label="Ely.by client ID" htmlFor="settings-ely-client-id">
                   <Input
                     id="settings-ely-client-id"
+                    name="elyby-client-id"
                     value={form.elybyClientId}
                     onChange={(event) =>
                       patchForm((previous) => ({
@@ -435,6 +462,7 @@ export function SettingsPage() {
                   <div className="relative">
                     <Input
                       id="settings-ely-secret"
+                      name="elyby-client-secret"
                       type={showElySecret ? "text" : "password"}
                       value={elySecretInput}
                       onChange={(event) => {
@@ -471,10 +499,10 @@ export function SettingsPage() {
                   </div>
                 </Field>
                 {config.elybyClientSecretSet && !clearElySecret ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-2 text-xs text-frost-muted">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-2 text-xs text-frost-muted">
                     <span>
                       Секрет сохранён:{" "}
-                      <span className="font-mono text-slate-300">{config.elybyClientSecretHint}</span>
+                      <span className="font-mono text-frost-muted">{config.elybyClientSecretHint}</span>
                     </span>
                     <Button
                       variant="ghost"
@@ -490,7 +518,7 @@ export function SettingsPage() {
                     </Button>
                   </div>
                 ) : clearElySecret ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-2 text-xs text-frost-warning">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-2 text-xs text-frost-warning">
                     <span>Секрет Ely.by будет удалён после сохранения настроек.</span>
                     <Button
                       variant="secondary"
@@ -512,6 +540,7 @@ export function SettingsPage() {
                 <div className="relative">
                   <Input
                     id="settings-cf-key"
+                    name="curseforge-api-key"
                     type={showCfKey ? "text" : "password"}
                     value={cfKeyInput}
                     onChange={(event) => {
@@ -549,12 +578,12 @@ export function SettingsPage() {
               </Field>
 
               {config.curseforgeApiKeySet && !clearCfKey ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-2 text-xs text-frost-muted">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-2 text-xs text-frost-muted">
                   <span className="inline-flex flex-wrap items-center gap-2">
-                    <KeyRound className="h-3.5 w-3.5 text-frost-success" strokeWidth={1.9} aria-hidden="true" />
+                    <KeyRound className="h-4 w-4 text-frost-success" strokeWidth={1.9} aria-hidden="true" />
                     <span>
                       Ключ сохранён:{" "}
-                      <span className="font-mono text-slate-300">{config.curseforgeApiKeyHint}</span>
+                      <span className="font-mono text-frost-muted">{config.curseforgeApiKeyHint}</span>
                     </span>
                   </span>
                   <Button
@@ -571,14 +600,14 @@ export function SettingsPage() {
                   </Button>
                 </div>
               ) : clearCfKey ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-2 text-xs text-frost-warning">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-2 text-xs text-frost-warning">
                   <span>Ключ CurseForge будет удалён после сохранения настроек.</span>
                   <Button variant="secondary" size="sm" disabled={saving} onClick={() => setClearCfKey(false)}>
                     Отменить
                   </Button>
                 </div>
               ) : (
-                <div className="rounded-xl border border-slate-800/75 bg-frost-bg/35 px-3.5 py-2.5 text-xs leading-relaxed text-frost-muted">
+                <div className="rounded-xl border border-slate-800/75 bg-frost-bg/35 px-4 py-3 text-xs leading-relaxed text-frost-muted">
                   Ключ не задан — CurseForge недоступен, каталог работает через Modrinth.
                 </div>
               )}
@@ -593,7 +622,7 @@ export function SettingsPage() {
             />
             <div className="mt-5 space-y-5">
               <fieldset>
-                <legend className="mb-2 text-[13px] font-medium leading-5 text-frost-muted">
+                <legend className="mb-2 text-sm font-medium leading-5 text-frost-muted">
                   Оперативная память
                 </legend>
                 <MemoryField
@@ -605,7 +634,7 @@ export function SettingsPage() {
               </fieldset>
 
               <div>
-                <div className="mb-2 text-[13px] font-medium leading-5 text-frost-muted">Пресет JVM</div>
+                <div className="mb-2 text-sm font-medium leading-5 text-frost-muted">Пресет JVM</div>
                 <JvmPresetField
                   value={form.preset}
                   onChange={(preset) => patchForm((previous) => ({ ...previous, preset }))}
@@ -614,13 +643,14 @@ export function SettingsPage() {
               </div>
 
               <fieldset>
-                <legend className="mb-2 text-[13px] font-medium leading-5 text-frost-muted">
+                <legend className="mb-2 text-sm font-medium leading-5 text-frost-muted">
                   Окно игры
                 </legend>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <Field label="Ширина, px" htmlFor="settings-default-width">
                     <Input
                       id="settings-default-width"
+                      name="default-window-width"
                       type="number"
                       min={320}
                       max={7680}
@@ -635,6 +665,7 @@ export function SettingsPage() {
                   <Field label="Высота, px" htmlFor="settings-default-height">
                     <Input
                       id="settings-default-height"
+                      name="default-window-height"
                       type="number"
                       min={240}
                       max={4320}
@@ -670,7 +701,7 @@ export function SettingsPage() {
               title="Мои привычки"
               description="Настройки, серверы и ресурспаки, которые применяются к новым сборкам."
             />
-            <div className="mt-5 space-y-1.5">
+            <div className="mt-5 space-y-2">
               <Switch
                 checked={form.habits.enabled}
                 onChange={(enabled) =>
@@ -752,24 +783,24 @@ export function SettingsPage() {
                 />
               </div>
 
-              <div className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-3.5">
+              <div className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1 basis-48">
                     <div className="text-sm font-medium text-frost-text">Снимок привычек</div>
                     {habitsResource.loading && !habitsResource.data ? (
                       <p className="mt-1 text-xs text-frost-muted">Загрузка состояния снимка…</p>
                     ) : habitsResource.error ? (
-                      <div className="mt-1 space-y-1.5 text-xs text-frost-danger">
+                      <div className="mt-1 space-y-2 text-xs text-frost-danger">
                         <p>{habitsResource.error.message}</p>
                         <Button variant="ghost" size="sm" onClick={habitsResource.reload}>
                           Повторить
                         </Button>
                       </div>
                     ) : habitsResource.data ? (
-                      <div className="mt-1.5 space-y-1 text-xs leading-relaxed text-frost-muted">
+                      <div className="mt-2 space-y-1 text-xs leading-relaxed text-frost-muted">
                         <div>
                           Сохранён {formatDate(habitsResource.data.capturedAt)} · сборка «
-                          <span className="text-slate-300">{habitsResource.data.sourceInstanceName}</span>
+                          <span className="text-frost-muted">{habitsResource.data.sourceInstanceName}</span>
                           » · {formatBytes(habitsResource.data.sizeBytes)}
                         </div>
                         <div className="flex flex-wrap gap-1.5">
@@ -790,7 +821,7 @@ export function SettingsPage() {
                         привычки“».{" "}
                         <Link
                           to="/instances"
-                          className="font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                          className="font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
                         >
                           Перейти к сборкам
                         </Link>
@@ -800,7 +831,7 @@ export function SettingsPage() {
                 </div>
 
                 {habitsResource.data ? (
-                  <div className="mt-4 space-y-2.5 border-t border-slate-800/60 pt-3.5">
+                  <div className="mt-4 space-y-3 border-t border-slate-800/60 pt-4">
                     <Field
                       label="Применить снимок к сборке"
                       htmlFor="settings-habits-target"
@@ -808,6 +839,7 @@ export function SettingsPage() {
                     >
                       <Select
                         id="settings-habits-target"
+                        name="habits-target"
                         value={habitTargetId}
                         onChange={(event) => setHabitTargetId(event.target.value)}
                         disabled={habitApplyBusy || habitClearBusy || habitInstances.length === 0}
@@ -861,7 +893,7 @@ export function SettingsPage() {
                 ) : null}
               </div>
 
-              <p className="px-1 text-xs leading-relaxed text-frost-muted/80">
+              <p className="px-1 text-xs leading-relaxed text-frost-muted">
                 Переключатели действуют для новых сборок.
               </p>
             </div>
@@ -873,7 +905,7 @@ export function SettingsPage() {
               title="Бэкапы миров"
               description="Резервные копии миров перед запуском и синхронизацией."
             />
-            <div className="mt-5 space-y-1.5">
+            <div className="mt-5 space-y-2">
               <Switch
                 checked={form.backups.beforeLaunch}
                 onChange={(beforeLaunch) =>
@@ -907,6 +939,7 @@ export function SettingsPage() {
                 >
                   <Input
                     id="settings-keep-per-world"
+                    name="backups-keep-per-world"
                     type="number"
                     min={1}
                     max={100}
@@ -956,20 +989,20 @@ export function SettingsPage() {
         <div className="mt-4 grid gap-5 md:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
           <div>
             <dl className="divide-y divide-slate-800/60 text-sm">
-              <div className="flex items-start justify-between gap-4 py-2.5 first:pt-0">
+              <div className="flex items-start justify-between gap-4 py-3 first:pt-0">
                 <dt className="shrink-0 text-xs text-frost-muted">Версия</dt>
-                <dd className="text-right font-mono text-xs text-slate-200">Frostborn {appInfo.version}</dd>
+                <dd className="text-right font-mono text-xs text-frost-text">Frostborn {appInfo.version}</dd>
               </div>
-              <div className="flex items-start justify-between gap-4 py-2.5">
+              <div className="flex items-start justify-between gap-4 py-3">
                 <dt className="shrink-0 text-xs text-frost-muted">Платформа</dt>
-                <dd className="text-right text-[13px] text-frost-text">
+                <dd className="text-right text-sm text-frost-text">
                   {osLabel(appInfo.os)} · {archLabel(appInfo.arch)}
                 </dd>
               </div>
               <div className="pt-3">
                 <dt className="text-xs font-medium text-frost-muted">Папка данных</dt>
                 <dd
-                  className="mt-1 break-all font-mono text-[11px] leading-relaxed text-frost-muted/85"
+                  className="mt-1 break-all font-mono text-xs leading-relaxed text-frost-muted"
                   title={appInfo.dataDir}
                 >
                   {appInfo.dataDir}
@@ -999,7 +1032,7 @@ export function SettingsPage() {
 
           <div className="rounded-xl border border-slate-800/80 bg-frost-bg/30 p-4">
             <div className="text-xs font-medium text-frost-muted">Полезные ссылки</div>
-            <p className="mt-1 text-xs leading-relaxed text-frost-muted/80">
+            <p className="mt-1 text-xs leading-relaxed text-frost-muted">
               Официальные сайты источников контента и компонентов.
             </p>
             <div className="mt-3 flex flex-wrap gap-1.5">
@@ -1029,12 +1062,12 @@ export function SettingsPage() {
         </div>
       ) : null}
 
-      <div className="sticky bottom-0 z-20 mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-frost-sidebar/90 px-4 py-3.5 shadow-2xl shadow-black/30 backdrop-blur-xl">
-        <div className="flex flex-wrap items-center gap-2.5">
+      <div className="sticky bottom-0 z-20 mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-frost-sidebar/90 px-4 py-3 backdrop-blur-xl">
+        <div className="flex flex-wrap items-center gap-2">
           <StatusPill tone={dirty ? "warning" : "neutral"}>
             {dirty ? "Есть несохранённые изменения" : "Все изменения сохранены"}
           </StatusPill>
-          <span className="text-xs text-frost-muted/75">Применяются ко всем сборкам</span>
+          <span className="text-xs text-frost-muted">Применяются ко всем сборкам</span>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="ghost" icon={RotateCcw} onClick={handleReset} disabled={!dirty || saving}>
@@ -1042,15 +1075,16 @@ export function SettingsPage() {
           </Button>
           <Button
             variant="primary"
+            type="submit"
             icon={Save}
             loading={saving}
             disabled={!dirty}
-            onClick={handleSave}
           >
             Сохранить настройки
           </Button>
         </div>
       </div>
+      </form>
 
       <ConfirmDialog
         open={habitConfirm === "apply"}
@@ -1077,7 +1111,7 @@ export function SettingsPage() {
         {habitError ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {habitError}
           </div>
@@ -1102,7 +1136,7 @@ export function SettingsPage() {
         {habitError ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {habitError}
           </div>
@@ -1119,7 +1153,7 @@ function SettingsSkeleton() {
         <div key={column} className="space-y-5">
           {Array.from({ length: column === 0 ? 1 : 2 }).map((__, index) => (
             <Card key={index} className="space-y-4 p-5">
-              <div className="flex items-center gap-3.5">
+              <div className="flex items-center gap-3">
                 <Skeleton className="h-9 w-9 rounded-xl" />
                 <div className="space-y-2">
                   <Skeleton className="h-4 w-40" />

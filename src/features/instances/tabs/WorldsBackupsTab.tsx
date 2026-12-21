@@ -204,7 +204,7 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
             {initialLoading ? (
               <div className="space-y-3">
                 {Array.from({ length: 3 }).map((_, index) => (
-                  <div key={index} className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/80 p-3.5">
+                  <div key={index} className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/80 p-4">
                     <div className="space-y-2">
                       <Skeleton className="h-4 w-40" />
                       <Skeleton className="h-3 w-56" />
@@ -221,11 +221,11 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
                 className="border-0 bg-transparent"
               />
             ) : (
-              <ul className="space-y-2.5">
+              <ul className="space-y-3">
                 {worlds.map((world) => (
                   <li
                     key={world.name}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-frost-bg/30 px-3.5 py-3"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-frost-bg/30 px-4 py-3"
                   >
                     <div className="min-w-0 flex-1 basis-48">
                       <div className="flex flex-wrap items-center gap-2">
@@ -239,7 +239,7 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
                           </Badge>
                         ) : null}
                       </div>
-                      <div className="mt-1 text-[11px] text-frost-muted">
+                      <div className="mt-1 text-xs text-frost-muted">
                         {formatBytes(world.sizeBytes)} · изменён {formatDate(world.modifiedAt)}
                       </div>
                     </div>
@@ -281,7 +281,7 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
             {initialLoading ? (
               <div className="space-y-3">
                 {Array.from({ length: 3 }).map((_, index) => (
-                  <div key={index} className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/80 p-3.5">
+                  <div key={index} className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/80 p-4">
                     <div className="space-y-2">
                       <Skeleton className="h-4 w-44" />
                       <Skeleton className="h-3 w-52" />
@@ -298,11 +298,11 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
                 className="border-0 bg-transparent"
               />
             ) : (
-              <ul className="max-h-[430px] space-y-2.5 overflow-y-auto pr-1">
+              <ul className="max-h-[430px] space-y-3 overflow-y-auto pr-1">
                 {backups.map((backup) => (
                   <li
                     key={backup.id}
-                    className="rounded-xl border border-slate-800/80 bg-frost-bg/30 px-3.5 py-3"
+                    className="rounded-xl border border-slate-800/80 bg-frost-bg/30 px-4 py-3"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1 basis-48">
@@ -314,7 +314,7 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
                             {backupTriggerLabel(backup.trigger)}
                           </Badge>
                         </div>
-                        <div className="mt-1 text-[11px] text-frost-muted">
+                        <div className="mt-1 text-xs text-frost-muted">
                           {formatDate(backup.createdAt)} · {formatBytes(backup.totalBytes)} · файлов:{" "}
                           {backup.fileCount}
                         </div>
@@ -334,7 +334,7 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
                           size="iconSm"
                           aria-label={`Удалить бэкап мира ${backup.worldName}`}
                           title="Удалить бэкап"
-                          disabled={busy !== null}
+                          disabled={actionsLocked}
                           onClick={() => openDelete(backup)}
                         >
                           <Trash2 className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
@@ -349,7 +349,7 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
         </Card>
       </div>
 
-      {progress && busy === "create" ? (
+      {progress && (busy === "create" || busy === "restore") ? (
         <TaskProgressView task={progress} />
       ) : null}
 
@@ -381,7 +381,7 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
         {restoreError ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {restoreError}
           </div>
@@ -414,7 +414,7 @@ export function WorldsBackupsTab({ instance }: { instance: InstanceDetail }) {
         {deleteError ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {deleteError}
           </div>

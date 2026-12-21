@@ -21,7 +21,7 @@ import { PageHeader } from "../../components/layout/PageHeader";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { ConfirmDialog } from "../../components/ui/ConfirmDialog";
-import { Badge, EmptyState, ErrorState, Skeleton } from "../../components/ui/Feedback";
+import { EmptyState, ErrorState, Skeleton } from "../../components/ui/Feedback";
 import { Field, Input } from "../../components/ui/Form";
 import { useToast } from "../../components/ui/Toast";
 import { useDataChanged } from "../../hooks/useDataChanged";
@@ -200,9 +200,9 @@ export function InstancesPage() {
       {warnings.length > 0 ? (
         <div
           role="status"
-          className="mb-5 rounded-2xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-3.5 text-sm text-frost-warning"
+          className="mb-5 rounded-2xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-4 text-sm text-frost-warning"
         >
-          <div className="flex items-start gap-2.5">
+          <div className="flex items-start gap-2">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
             <div>
               <div className="font-medium">Некоторые сборки пропущены</div>
@@ -222,9 +222,9 @@ export function InstancesPage() {
         <div className="grid gap-5 [grid-template-columns:repeat(auto-fill,minmax(320px,1fr))]">
           {Array.from({ length: 3 }).map((_, index) => (
             <Card key={index} className="p-5">
-              <div className="flex items-start gap-3.5">
+              <div className="flex items-start gap-3">
                 <Skeleton className="h-12 w-12 rounded-2xl" />
-                <div className="flex-1 space-y-2.5">
+                <div className="flex-1 space-y-3">
                   <Skeleton className="h-4 w-2/3" />
                   <div className="flex gap-2">
                     <Skeleton className="h-5 w-24 rounded-full" />
@@ -263,9 +263,12 @@ export function InstancesPage() {
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
-                placeholder="Поиск по названию, версии или загрузчику"
+                placeholder="Поиск по названию, версии или загрузчику…"
                 className="pl-9 pr-9"
                 aria-label="Поиск сборок"
+                name="instances-search"
+                autoComplete="off"
+                spellCheck={false}
               />
               {search ? (
                 <button
@@ -274,7 +277,7 @@ export function InstancesPage() {
                   className="absolute right-2.5 top-1/2 z-10 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-frost-muted transition-colors hover:bg-white/[0.05] hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
                   aria-label="Очистить поиск"
                 >
-                  <X className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+                  <X className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
                 </button>
               ) : null}
             </div>
@@ -393,9 +396,9 @@ const InstanceCard = memo(function InstanceCard({
 
   return (
     <Card className="group flex flex-col p-5 transition-[border-color,transform] duration-150 ease-out hover:-translate-y-px hover:border-sky-400/30">
-      <div className="flex items-start gap-3.5">
+      <div className="flex items-start gap-3">
         <div
-          className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-slate-800/80 bg-frost-bg/50 text-lg font-semibold text-sky-300"
+          className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-slate-800/80 bg-frost-bg/50 text-base font-semibold text-sky-300"
           aria-hidden="true"
         >
           {monogram(instance.name)}
@@ -403,14 +406,17 @@ const InstanceCard = memo(function InstanceCard({
         <div className="min-w-0 flex-1">
           <Link
             to={`/instances/${instance.id}`}
-            className="block truncate rounded-md text-[15px] font-semibold tracking-tight text-frost-text transition-colors hover:text-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+            className="block truncate rounded-md text-base font-semibold tracking-tight text-frost-text transition-colors hover:text-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
             title={title}
           >
             {instance.name}
           </Link>
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            <Badge tone="accent">Minecraft {instance.minecraftVersion}</Badge>
-            <Badge>{loaderText}</Badge>
+          <div className="mt-1 flex min-w-0 items-center gap-2 font-mono text-xs text-frost-muted">
+            <span className="shrink-0 text-sky-300">Minecraft {instance.minecraftVersion}</span>
+            <span aria-hidden="true" className="text-slate-600">
+              /
+            </span>
+            <span className="truncate">{loaderText}</span>
           </div>
         </div>
         <Link
@@ -418,13 +424,13 @@ const InstanceCard = memo(function InstanceCard({
           aria-label={`Открыть сборку ${instance.name}`}
           className="-mr-1 -mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-frost-muted transition-colors hover:bg-white/[0.04] hover:text-frost-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
         >
-          <ChevronRight className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+          <ChevronRight className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
         </Link>
       </div>
 
-      <div className="mt-4 space-y-1.5 text-xs text-frost-muted">
+      <div className="mt-4 space-y-2 text-xs text-frost-muted">
         <div className="flex items-center gap-2">
-          <Clock3 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+          <Clock3 className="h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
           <span className="truncate">
             {instance.lastPlayedAt
               ? `Последний запуск: ${formatDate(instance.lastPlayedAt)}`
@@ -432,8 +438,8 @@ const InstanceCard = memo(function InstanceCard({
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <Timer className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} aria-hidden="true" />
-          <span className="truncate">
+          <Timer className="h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+          <span className="truncate tabular-nums">
             {instance.playtimeSeconds > 0
               ? `В игре: ${formatPlaytime(instance.playtimeSeconds)}`
               : "Время в игре: 0 мин"}
@@ -467,7 +473,7 @@ const InstanceCard = memo(function InstanceCard({
           title="Открыть папку сборки"
           onClick={() => onOpenFolder(instance)}
         >
-          <FolderOpen className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
+          <FolderOpen className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
         </Button>
         <Button
           variant="dangerGhost"
@@ -476,7 +482,7 @@ const InstanceCard = memo(function InstanceCard({
           title="Удалить сборку"
           onClick={() => onDelete(instance)}
         >
-          <Trash2 className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
+          <Trash2 className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
         </Button>
       </div>
     </Card>

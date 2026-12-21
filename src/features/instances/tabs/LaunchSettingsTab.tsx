@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Coffee,
   Download,
@@ -33,6 +33,7 @@ import {
 import { TaskProgressView } from "../../../components/ui/TaskProgressView";
 import { useToast } from "../../../components/ui/Toast";
 import { useResource } from "../../../hooks/useResource";
+import { useUnsavedChangesWarning } from "../../../hooks/useUnsavedChangesWarning";
 import { useTaskProgress } from "../../../context/TaskProgressContext";
 import { cn } from "../../../lib/format";
 import { api, toAppError } from "../../../lib/ipc";
@@ -96,9 +97,10 @@ function parseIntStrict(raw: string): number | null {
 export interface LaunchSettingsTabProps {
   instance: InstanceDetail;
   onUpdated: (updated: InstanceDetail) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProps) {
+export function LaunchSettingsTab({ instance, onUpdated, onDirtyChange }: LaunchSettingsTabProps) {
   const { push } = useToast();
   const baseline = useMemo(() => formFromInstance(instance), [instance]);
   const [form, setForm] = useState<LaunchFormState>(() => formFromInstance(instance));
@@ -154,7 +156,8 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
         mode === "download"
           ? await api.installJavaRuntime(requiredJava, taskId)
           : await api.ensureJava(instance.id, taskId);
-      await refreshJava();
+      // Сбой повторного сканирования не должен превращать успешную установку в ошибку.
+      await refreshJava().catch(() => undefined);
       push({
         tone: "success",
         title: "Java готова",
@@ -283,12 +286,29 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
     }
   };
 
+  const dirty = useMemo(() => JSON.stringify(form) !== JSON.stringify(baseline), [form, baseline]);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+
+  useUnsavedChangesWarning(dirty);
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  // Смена сборки — форма всегда пересобирается из новых данных.
   useEffect(() => {
     setForm(formFromInstance(instance));
     setSaveError(null);
-  }, [instance]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instance.id]);
 
-  const dirty = useMemo(() => JSON.stringify(form) !== JSON.stringify(baseline), [form, baseline]);
+  // Внешнее обновление данных (data-changed, выход из игры) не затирает несохранённые правки.
+  useEffect(() => {
+    if (dirtyRef.current) return;
+    setForm(formFromInstance(instance));
+    setSaveError(null);
+  }, [instance]);
 
   const patchForm = (updater: (previous: LaunchFormState) => LaunchFormState) => {
     setForm(updater);
@@ -312,7 +332,15 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
       setSaveError("Ширина и высота окна должны быть целыми числами.");
       return;
     }
-    if (port === null) {
+    if (width < 320 || width > 7680) {
+      setSaveError("Ширина окна должна быть от 320 до 7680 пикселей.");
+      return;
+    }
+    if (height < 240 || height > 4320) {
+      setSaveError("Высота окна должна быть от 240 до 4320 пикселей.");
+      return;
+    }
+    if (port === null || port < 1 || port > 65535) {
       setSaveError("Порт Quick Join должен быть целым числом от 1 до 65535.");
       return;
     }
@@ -359,6 +387,9 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
               },
       });
       onUpdated(updated);
+      // Синхронизируем форму с нормализованным ответом backend (trim аргументов и т.п.).
+      setForm(formFromInstance(updated));
+      setSaveError(null);
       push({
         tone: "success",
         title: "Настройки запуска сохранены",
@@ -393,7 +424,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
         />
         <div className="mt-5 space-y-4">
           <div>
-            <div className="mb-2 text-[13px] font-medium leading-5 text-frost-muted">
+            <div className="mb-2 text-sm font-medium leading-5 text-frost-muted">
               Тип загрузчика
             </div>
             <SegmentedControl
@@ -425,7 +456,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
                   Загрузка версий {loaderLabel(loaderKindChoice)}…
                 </div>
               ) : loaderVersionsResource.error ? (
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3 py-2.5 text-xs text-frost-danger">
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3 py-3 text-xs text-frost-danger">
                   <span className="min-w-0 flex-1">{loaderVersionsResource.error.message}</span>
                   <Button
                     variant="ghost"
@@ -438,13 +469,14 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
                   </Button>
                 </div>
               ) : loaderVersionOptions.length === 0 ? (
-                <div className="rounded-xl border border-slate-800/80 bg-frost-bg/40 px-3.5 py-3 text-xs leading-relaxed text-frost-muted">
+                <div className="rounded-xl border border-slate-800/80 bg-frost-bg/40 px-4 py-3 text-xs leading-relaxed text-frost-muted">
                   Для Minecraft {instance.minecraftVersion} нет доступных версий{" "}
                   {loaderLabel(loaderKindChoice)}.
                 </div>
               ) : (
                 <Select
                   id="loader-version-select"
+                  name="loader-version"
                   value={loaderVersionChoice}
                   onChange={(event) => {
                     setLoaderVersionChoice(event.target.value);
@@ -493,7 +525,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
           ) : null}
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs leading-relaxed text-frost-muted/80">
+            <p className="text-xs leading-relaxed text-frost-muted">
               {loaderKindChoice === "vanilla"
                 ? "Установка не требуется."
                 : loaderKindChoice === "fabric" || loaderKindChoice === "quilt"
@@ -578,6 +610,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
                 >
                   <Select
                     id="launch-java-runtime"
+                    name="java-runtime"
                     value={
                       javaRuntimes.some((runtime) => runtime.executable === form.javaExecutable)
                         ? form.javaExecutable
@@ -610,6 +643,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
                 >
                   <Input
                     id="launch-java-executable"
+                    name="java-executable"
                     value={form.javaExecutable}
                     onChange={(event) =>
                       patchForm((previous) => ({ ...previous, javaExecutable: event.target.value }))
@@ -683,16 +717,16 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
                 использована автоматически.
               </div>
             ) : (
-              <div className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-2.5">
+              <div className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-3">
                 <div className="text-xs font-medium text-frost-muted">
                   Найдено Java: {javaRuntimes.length}
                   {requiredJava !== null ? ` · требуется Java ${requiredJava}` : ""}
                 </div>
-                <ul className="mt-2 max-h-36 space-y-1.5 overflow-y-auto pr-1 text-xs">
+                <ul className="mt-2 max-h-36 space-y-2 overflow-y-auto pr-1 text-xs">
                   {javaRuntimes.slice(0, 12).map((runtime) => (
                     <li key={runtime.executable} className="flex items-start justify-between gap-3">
                       <span
-                        className="min-w-0 truncate font-mono text-[11px] text-frost-muted"
+                        className="min-w-0 truncate font-mono text-xs text-frost-muted"
                         title={runtime.executable}
                       >
                         {runtime.executable}
@@ -728,7 +762,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
         />
         <div className="mt-5 space-y-5">
           <div>
-            <div className="mb-2 text-[13px] font-medium leading-5 text-frost-muted">Пресет JVM</div>
+            <div className="mb-2 text-sm font-medium leading-5 text-frost-muted">Пресет JVM</div>
             <JvmPresetField
               value={form.preset}
               onChange={(preset) => patchForm((previous) => ({ ...previous, preset }))}
@@ -742,6 +776,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
           >
             <Textarea
               id="launch-extra-args"
+              name="extra-jvm-args"
               rows={4}
               value={form.extraArgsText}
               onChange={(event) =>
@@ -768,6 +803,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
               <Field label="Ширина, px" htmlFor="launch-window-width">
                 <Input
                   id="launch-window-width"
+                  name="window-width"
                   type="number"
                   min={320}
                   max={7680}
@@ -782,6 +818,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
               <Field label="Высота, px" htmlFor="launch-window-height">
                 <Input
                   id="launch-window-height"
+                  name="window-height"
                   type="number"
                   min={240}
                   max={4320}
@@ -821,6 +858,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
               >
                 <Input
                   id="launch-quick-join-server"
+                  name="quick-join-server"
                   value={form.quickJoinServer}
                   onChange={(event) =>
                     patchForm((previous) => ({ ...previous, quickJoinServer: event.target.value }))
@@ -834,6 +872,7 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
               <Field label="Порт" htmlFor="launch-quick-join-port">
                 <Input
                   id="launch-quick-join-port"
+                  name="quick-join-port"
                   type="number"
                   min={1}
                   max={65535}
@@ -859,12 +898,12 @@ export function LaunchSettingsTab({ instance, onUpdated }: LaunchSettingsTabProp
         </div>
       ) : null}
 
-      <div className="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-frost-sidebar/90 px-4 py-3.5 shadow-2xl shadow-black/30 backdrop-blur-xl">
-        <div className="flex flex-wrap items-center gap-2.5">
+      <div className="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-frost-sidebar/90 px-4 py-3 backdrop-blur-xl">
+        <div className="flex flex-wrap items-center gap-2">
           <StatusPill tone={dirty ? "warning" : "neutral"}>
             {dirty ? "Есть несохранённые изменения" : "Все изменения сохранены"}
           </StatusPill>
-          <span className="text-xs text-frost-muted/75">Сохраняются в настройках сборки</span>
+          <span className="text-xs text-frost-muted">Сохраняются в настройках сборки</span>
         </div>
         <div className="flex items-center gap-2">
           <Button

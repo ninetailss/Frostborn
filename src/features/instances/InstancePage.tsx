@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -19,7 +19,7 @@ import { Card } from "../../components/ui/Card";
 import { ConfirmDialog } from "../../components/ui/ConfirmDialog";
 import { Badge, ErrorState, Skeleton } from "../../components/ui/Feedback";
 import { Field, Input } from "../../components/ui/Form";
-import { Tabs, type TabItem } from "../../components/ui/Tabs";
+import { Tabs, tabPanelProps, type TabItem } from "../../components/ui/Tabs";
 import { TaskProgressView } from "../../components/ui/TaskProgressView";
 import { useToast } from "../../components/ui/Toast";
 import { useTaskProgress } from "../../context/TaskProgressContext";
@@ -32,7 +32,7 @@ import {
   loaderLabel,
   monogram,
 } from "../../lib/format";
-import { api, findActiveAccount, toAppError } from "../../lib/ipc";
+import { api, findLaunchAccount, toAppError } from "../../lib/ipc";
 import type { AccountsView, InstanceDetail } from "../../lib/types";
 import { ConsoleTab } from "./tabs/ConsoleTab";
 import { LaunchSettingsTab } from "./tabs/LaunchSettingsTab";
@@ -58,6 +58,7 @@ export function InstancePage() {
   const { latest } = useTaskProgress();
   const { openFolderSafe } = useShellActions();
   const [searchParams, setSearchParams] = useSearchParams();
+  const tabsIdBase = useId();
 
   const resource = useResource(() => api.getInstance(instanceId), [instanceId]);
   const accountsResource = useResource<AccountsView>(() => api.listAccounts(), []);
@@ -71,6 +72,7 @@ export function InstancePage() {
   const [launching, setLaunching] = useState(false);
   const [stopOpen, setStopOpen] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [launchDirty, setLaunchDirty] = useState(false);
   const autoplayRef = useRef(false);
 
   const rawTab = searchParams.get("tab");
@@ -78,7 +80,24 @@ export function InstancePage() {
     ? (rawTab as TabValue)
     : "overview";
 
+  // При переходе на другую сборку сбрасываем локальное состояние модалок и автозапуска.
+  useEffect(() => {
+    autoplayRef.current = false;
+    setDeleteOpen(false);
+    setDeleteText("");
+    setDeleteError(null);
+    setStopOpen(false);
+    setLaunchDirty(false);
+  }, [instanceId]);
+
   const setTab = (tab: TabValue) => {
+    if (activeTab === "launch" && tab !== "launch" && launchDirty) {
+      const confirmed = window.confirm(
+        "В настройках запуска есть несохранённые изменения. Перейти без сохранения?",
+      );
+      if (!confirmed) return;
+    }
+    if (tab !== "launch") setLaunchDirty(false);
     setSearchParams(
       (previous) => {
         const next = new URLSearchParams(previous);
@@ -195,7 +214,7 @@ export function InstancePage() {
           to="/instances"
           className="mb-5 inline-flex items-center gap-1.5 rounded-md text-xs font-medium text-frost-muted transition-colors hover:text-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
         >
-          <ArrowLeft className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+          <ArrowLeft className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
           Сборки
         </Link>
         <ErrorState
@@ -217,7 +236,8 @@ export function InstancePage() {
   }
 
   const dto = instance;
-  const activeAccount = findActiveAccount(accounts);
+  // Показываем аккаунт, с которым сборка реально будет запущена (lastAccountId → глобальный активный).
+  const activeAccount = findLaunchAccount(accounts, dto.lastAccountId);
   const loaderText =
     dto.loader.kind === "vanilla"
       ? loaderLabel(dto.loader.kind)
@@ -237,7 +257,7 @@ export function InstancePage() {
           to="/instances"
           className="inline-flex items-center gap-1.5 rounded-md text-xs font-medium text-frost-muted transition-colors hover:text-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
         >
-          <ArrowLeft className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+          <ArrowLeft className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
           Сборки
         </Link>
 
@@ -257,7 +277,7 @@ export function InstancePage() {
                 <Badge tone="accent">Minecraft {dto.minecraftVersion}</Badge>
                 <Badge>{loaderText}</Badge>
                 {activeAccount ? (
-                  <Badge tone="success" icon={UserRound}>
+                  <Badge tone="neutral" icon={UserRound}>
                     {activeAccount.username}
                   </Badge>
                 ) : (
@@ -273,7 +293,7 @@ export function InstancePage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="secondary"
               size="icon"
@@ -339,13 +359,28 @@ export function InstancePage() {
 
       {launchProgress ? <TaskProgressView task={launchProgress} className="mb-5" /> : null}
 
-      <Tabs tabs={TABS} value={activeTab} onChange={setTab} ariaLabel="Разделы сборки" className="mb-5" />
+      <Tabs
+        tabs={TABS}
+        value={activeTab}
+        onChange={setTab}
+        ariaLabel="Разделы сборки"
+        idBase={tabsIdBase}
+        className="mb-5"
+      />
 
-      {activeTab === "overview" ? <OverviewTab instance={instance} accounts={accounts} /> : null}
-      {activeTab === "mods" ? <ModsTab instance={instance} /> : null}
-      {activeTab === "worlds" ? <WorldsBackupsTab instance={instance} /> : null}
-      {activeTab === "launch" ? <LaunchSettingsTab instance={instance} onUpdated={handleUpdated} /> : null}
-      {activeTab === "console" ? <ConsoleTab instance={instance} /> : null}
+      <div {...tabPanelProps(tabsIdBase, activeTab)} className="focus-visible:outline-none">
+        {activeTab === "overview" ? <OverviewTab instance={instance} accounts={accounts} /> : null}
+        {activeTab === "mods" ? <ModsTab instance={instance} /> : null}
+        {activeTab === "worlds" ? <WorldsBackupsTab instance={instance} /> : null}
+        {activeTab === "launch" ? (
+          <LaunchSettingsTab
+            instance={instance}
+            onUpdated={handleUpdated}
+            onDirtyChange={setLaunchDirty}
+          />
+        ) : null}
+        {activeTab === "console" ? <ConsoleTab instance={instance} /> : null}
+      </div>
 
       <ConfirmDialog
         open={stopOpen}
@@ -414,7 +449,7 @@ function InstancePageSkeleton() {
       <div className="mt-4 flex flex-wrap items-start justify-between gap-5">
         <div className="flex items-start gap-4">
           <Skeleton className="h-14 w-14 rounded-2xl" />
-          <div className="space-y-2.5">
+          <div className="space-y-3">
             <Skeleton className="h-7 w-56" />
             <div className="flex gap-2">
               <Skeleton className="h-5 w-28 rounded-full" />
@@ -423,7 +458,7 @@ function InstancePageSkeleton() {
             <Skeleton className="h-3 w-44" />
           </div>
         </div>
-        <div className="flex gap-2.5">
+        <div className="flex gap-2">
           <Skeleton className="h-9 w-9 rounded-xl" />
           <Skeleton className="h-9 w-9 rounded-xl" />
           <Skeleton className="h-11 w-40 rounded-xl" />
@@ -441,7 +476,7 @@ function InstancePageSkeleton() {
           {Array.from({ length: 4 }).map((_, index) => (
             <div key={index} className="flex items-center gap-3">
               <Skeleton className="h-8 w-8 rounded-lg" />
-              <div className="flex-1 space-y-1.5">
+              <div className="flex-1 space-y-2">
                 <Skeleton className="h-3.5 w-40" />
                 <Skeleton className="h-3 w-64 max-w-full" />
               </div>
@@ -453,7 +488,7 @@ function InstancePageSkeleton() {
           {Array.from({ length: 5 }).map((_, index) => (
             <div key={index} className="flex justify-between gap-4">
               <Skeleton className="h-3 w-24" />
-              <Skeleton className="h-3 w-32" />
+              <Skeleton className="h-4 w-42" />
             </div>
           ))}
         </Card>

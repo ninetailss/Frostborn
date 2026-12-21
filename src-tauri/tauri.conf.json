@@ -29,7 +29,7 @@
   },
   "plugins": {
     "shell": {
-      "open": "((https://(login\\.microsoftonline\\.com|www\\.microsoft\\.com|microsoft\\.com|ely\\.by|account\\.ely\\.by|modrinth\\.com|www\\.modrinth\\.com|curseforge\\.com|www\\.curseforge\\.com|github\\.com|adoptium\\.net|www\\.adoptium\\.net|cloudflare\\.com|www\\.cloudflare\\.com)(/[^\\s\"'<>]*)?)|(([A-Za-z]:[\\\\/]|/)[^\\x00-\\x1f\"'<>]+))"
+      "open": "^(?:https://(?:login\\.microsoftonline\\.com|www\\.microsoft\\.com|microsoft\\.com|ely\\.by|account\\.ely\\.by|modrinth\\.com|www\\.modrinth\\.com|curseforge\\.com|www\\.curseforge\\.com|github\\.com|adoptium\\.net|www\\.adoptium\\.net|cloudflare\\.com|www\\.cloudflare\\.com)(?:/[^\\s\"'<>]*)?|(?:[A-Za-z]:[\\\\/]|/)[^\\x00-\\x1f\"'<>]+)$"
     }
   },
   "bundle": {

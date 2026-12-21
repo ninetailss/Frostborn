@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -199,9 +200,18 @@ fn read_backup_metas(backups_dir: &Path) -> Vec<BackupMeta> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let Ok(meta) = storage::read_json::<BackupMeta>(&path) else {
+        // Идентификатор бэкапа — канонический UUID из имени файла, а не из содержимого JSON:
+        // так подменённый `id` не сможет направить retention на чужие файлы.
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
+        let Ok(uuid) = Uuid::parse_str(stem) else {
+            continue;
+        };
+        let Ok(mut meta) = storage::read_json::<BackupMeta>(&path) else {
+            continue;
+        };
+        meta.id = uuid.to_string();
         if path.with_extension("zip").is_file() {
             metas.push(meta);
         }
@@ -244,7 +254,11 @@ fn delete_backup_files(backups_dir: &Path, backup_id: &str) -> Result<(), AppErr
     Ok(())
 }
 
-fn apply_retention_sync(backups_dir: &Path, keep_per_world: u32) -> Result<(), AppError> {
+fn apply_retention_sync(
+    backups_dir: &Path,
+    keep_per_world: u32,
+    protected_id: Option<&str>,
+) -> Result<(), AppError> {
     let keep = keep_per_world.max(1) as usize;
     let metas = read_backup_metas(backups_dir);
     let mut auto_by_world: std::collections::HashMap<String, Vec<BackupMeta>> = std::collections::HashMap::new();
@@ -254,13 +268,21 @@ fn apply_retention_sync(backups_dir: &Path, keep_per_world: u32) -> Result<(), A
         }
     }
     for (_, mut list) in auto_by_world {
-        // Сортировка от старых к новым: удаляем самые старые автоматические копии.
+        // Сортировка от старых к новым: удаляем самые старые автоматические копии,
+        // но никогда не трогаем бэкап, из которого сейчас восстанавливается мир.
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
-        if list.len() > keep {
-            let remove_count = list.len() - keep;
-            for meta in list.into_iter().take(remove_count) {
-                let _ = delete_backup_files(backups_dir, &meta.id);
+        let mut excess = list.len().saturating_sub(keep);
+        for meta in list {
+            if excess == 0 {
+                break;
             }
+            if Some(meta.id.as_str()) == protected_id {
+                continue;
+            }
+            if let Err(err) = delete_backup_files(backups_dir, &meta.id) {
+                tracing::warn!(backup_id = %meta.id, error = %err, "Не удалось удалить старый бэкап по retention");
+            }
+            excess -= 1;
         }
     }
     Ok(())
@@ -309,6 +331,7 @@ fn collect_world_files(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_backup_sync(
     game_dir: &Path,
     backups_dir: &Path,
@@ -317,6 +340,7 @@ fn create_backup_sync(
     world_name: &str,
     trigger: BackupTrigger,
     keep_per_world: u32,
+    protected_id: Option<&str>,
 ) -> Result<BackupMeta, AppError> {
     if !is_safe_world_name(world_name) {
         return Err(AppError::coded("BACKUP_INVALID", "Некорректное имя мира."));
@@ -420,7 +444,7 @@ fn create_backup_sync(
         ));
     }
     if trigger.is_automatic() {
-        apply_retention_sync(backups_dir, keep_per_world)?;
+        apply_retention_sync(backups_dir, keep_per_world, protected_id)?;
     }
     Ok(meta)
 }
@@ -507,6 +531,8 @@ pub async fn create_world_backup(
         reporter.set_totals(targets.len() as u64, 0);
         let mut created = Vec::new();
         for world in targets {
+            // Отмена задачи проверяется перед каждым следующим миром.
+            reporter.check_cancelled()?;
             reporter.set_stage("backup", Some(&format!("Резервная копия мира «{world}»…")));
             let paths = state.paths.clone();
             let instance_id_owned = instance.id.clone();
@@ -523,6 +549,7 @@ pub async fn create_world_backup(
                     &world_clone,
                     BackupTrigger::Manual,
                     keep,
+                    None,
                 )
             })
             .await
@@ -590,6 +617,9 @@ pub async fn auto_backup_for_operation(
     }
     let mut created = 0u64;
     for world in worlds {
+        if let Some(rep) = reporter {
+            rep.check_cancelled()?;
+        }
         let paths = state.paths.clone();
         let instance_id = instance.id.clone();
         let mc_version = instance.minecraft_version.clone();
@@ -606,6 +636,7 @@ pub async fn auto_backup_for_operation(
                 &world_clone,
                 trigger,
                 keep,
+                None,
             )
         })
         .await
@@ -683,11 +714,20 @@ fn extract_backup_zip(zip_path: &Path, staging: &Path) -> Result<(u64, u64), App
         ));
     }
     let mut declared_total = 0u64;
+    let mut seen_names: HashSet<String> = HashSet::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|err| {
             AppError::coded_details("BACKUP_INVALID", "Ошибка чтения ZIP-архива бэкапа.", err.to_string())
         })?;
-        let (_path, is_dir) = validate_zip_entry(&mut entry)?;
+        let (path, is_dir) = validate_zip_entry(&mut entry)?;
+        // Регистронезависимая проверка дублей: на Windows/macOS `a.dat` и `A.DAT` — один файл.
+        let key = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if !seen_names.insert(key) {
+            return Err(AppError::coded(
+                "ARCHIVE_UNSAFE",
+                "ZIP-архив бэкапа содержит повторяющиеся пути.",
+            ));
+        }
         if !is_dir {
             declared_total = declared_total.saturating_add(entry.size());
             if declared_total > MAX_RESTORE_BYTES {
@@ -748,6 +788,25 @@ fn extract_backup_zip(zip_path: &Path, staging: &Path) -> Result<(u64, u64), App
     Ok((files, bytes))
 }
 
+/// Убирает «осиротевшие» после сбоя временные каталоги восстановления в saves/.
+fn cleanup_stale_save_temps(saves_dir: &Path) {
+    let Ok(entries) = fs::read_dir(saves_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with(".restore-") || name.starts_with(".old-")) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() && !crate::core::storage::is_symlink_or_reparse(&meta) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
 pub async fn restore_world_backup(
     state: &AppState,
     instance_id: &str,
@@ -773,6 +832,7 @@ pub async fn restore_world_backup(
         }
         let zip_path = backups_dir.join(format!("{}.zip", meta.id));
         let saves_dir = game_dir.join("saves");
+        cleanup_stale_save_temps(&saves_dir);
         let staging = saves_dir.join(format!(".restore-{}", Uuid::new_v4().simple()));
         reporter.set_stage("restoring", Some(&format!("Распаковка мира «{}»…", meta.world_name)));
 
@@ -802,6 +862,8 @@ pub async fn restore_world_backup(
             let mc_version = instance.minecraft_version.clone();
             let world_name = meta.world_name.clone();
             let keep = state.config.read().await.backups.keep_per_world;
+            // Восстанавливаемый бэкап защищён от retention, даже если он самый старый из авто-копий.
+            let protected_backup_id = meta.id.clone();
             let backup_result = tokio::task::spawn_blocking(move || {
                 create_backup_sync(
                     &game_dir_clone,
@@ -811,6 +873,7 @@ pub async fn restore_world_backup(
                     &world_name,
                     BackupTrigger::BeforeRestore,
                     keep,
+                    Some(protected_backup_id.as_str()),
                 )
             })
             .await
@@ -899,6 +962,9 @@ pub async fn restore_world_backup(
 
 pub async fn delete_world_backup(state: &AppState, instance_id: &str, backup_id: &str) -> Result<(), AppError> {
     let uuid = parse_instance_id(instance_id)?;
+    // Удаление синхронизировано с бэкапом/восстановлением/запуском той же сборки.
+    let _guard = state.try_lock_instance(&uuid)?;
+    let _ = instances::load_instance(state, instance_id).await?;
     let backups_dir = state.paths.backups_dir_for(&uuid.to_string())?;
     let parsed = Uuid::parse_str(backup_id.trim()).map_err(|_| {
         AppError::coded("BACKUP_NOT_FOUND", "Резервная копия не найдена.")
@@ -1085,6 +1151,31 @@ mod tests {
             writer.finish().unwrap();
         }
         assert_eq!(extract_backup_zip(&abs_zip, &staging).unwrap_err().code(), "ARCHIVE_UNSAFE");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejects_case_insensitive_duplicate_backup_entries() {
+        let root = std::env::temp_dir().join(format!("frostborn-backup-case-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let staging = root.join("staging");
+        let zip_path = root.join("case.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("level.dat", options).unwrap();
+            writer.write_all(b"one").unwrap();
+            // На Windows/macOS `LEVEL.DAT` перезаписал бы `level.dat` — архив отклоняется.
+            writer.start_file("LEVEL.DAT", options).unwrap();
+            writer.write_all(b"two").unwrap();
+            writer.finish().unwrap();
+        }
+        assert_eq!(
+            extract_backup_zip(&zip_path, &staging).unwrap_err().code(),
+            "ARCHIVE_UNSAFE"
+        );
+        assert!(!staging.exists());
         let _ = fs::remove_dir_all(root);
     }
 }

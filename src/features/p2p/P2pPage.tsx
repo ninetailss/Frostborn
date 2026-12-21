@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -137,25 +137,39 @@ export function P2pPage() {
   const [joinResult, setJoinResult] = useState<P2pJoinResult | null>(null);
   const [launchingGame, setLaunchingGame] = useState(false);
   const [launchNotice, setLaunchNotice] = useState<LaunchNotice | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const statusEventSeenRef = useRef(false);
+  const statusRequestRef = useRef(0);
+
+  const loadStatus = useCallback(async () => {
+    const requestId = ++statusRequestRef.current;
+    setStatusError(null);
+    try {
+      const response = await api.p2pGetStatus();
+      if (requestId !== statusRequestRef.current) return;
+      // Если событие p2p-status уже пришло, ответ get_status может быть старше — не перезаписываем.
+      if (!statusEventSeenRef.current) {
+        setHostStatus(response.host);
+        setClientStatus(response.client);
+      }
+      if (response.host.instanceId) {
+        setHostInstanceId(response.host.instanceId);
+        setHostTouched(true);
+      }
+    } catch (reason) {
+      if (requestId !== statusRequestRef.current) return;
+      setStatusError(toAppError(reason).message);
+    }
+  }, []);
 
   useEffect(() => {
     let disposed = false;
     let unlisten: UnlistenFn | undefined;
-    api
-      .p2pGetStatus()
-      .then((response) => {
-        if (disposed) return;
-        setHostStatus(response.host);
-        setClientStatus(response.client);
-        if (response.host.instanceId) {
-          setHostInstanceId(response.host.instanceId);
-          setHostTouched(true);
-        }
-      })
-      .catch(() => undefined);
+    void loadStatus();
 
     onP2pStatus((event: P2pStatusEvent) => {
       if (disposed) return;
+      statusEventSeenRef.current = true;
       if (event.role === "host") {
         setHostStatus((previous) => {
           if (event.state === "idle") {
@@ -193,9 +207,10 @@ export function P2pPage() {
 
     return () => {
       disposed = true;
+      statusRequestRef.current += 1;
       unlisten?.();
     };
-  }, []);
+  }, [loadStatus]);
 
   useEffect(() => {
     if (hostStatus.active && hostStatus.instanceId) return;
@@ -434,6 +449,18 @@ export function P2pPage() {
         description="Передайте сборку другу напрямую: он получит копию модов, настроек и ресурспаков по коду или ссылке."
       />
 
+      {statusError ? (
+        <div
+          role="alert"
+          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-frost-danger/25 bg-frost-danger/[0.05] px-4 py-3 text-sm text-frost-danger"
+        >
+          <span>Не удалось получить состояние раздачи: {statusError}</span>
+          <Button variant="secondary" size="sm" icon={RefreshCw} onClick={() => void loadStatus()}>
+            Повторить
+          </Button>
+        </div>
+      ) : null}
+
       <div className="grid items-start gap-5 xl:grid-cols-2">
         <Card className="p-5">
           <CardHeader
@@ -490,7 +517,7 @@ export function P2pPage() {
             </Field>
 
             <div>
-              <div className="mb-2 text-[13px] font-medium leading-5 text-frost-muted">
+              <div className="mb-2 text-sm font-medium leading-5 text-frost-muted">
                 Этапы запуска раздачи
               </div>
               <ol className="grid grid-cols-5 gap-1.5" aria-label="Этапы запуска раздачи">
@@ -511,7 +538,7 @@ export function P2pPage() {
                     >
                       <span
                         className={cn(
-                          "flex h-6 w-6 items-center justify-center rounded-full border font-mono text-[11px]",
+                          "flex h-6 w-6 items-center justify-center rounded-full border font-mono text-xs",
                           done
                             ? "border-frost-success/30 bg-frost-success/10 text-frost-success"
                             : active
@@ -520,16 +547,16 @@ export function P2pPage() {
                         )}
                       >
                         {done ? (
-                          <Check className="h-3.5 w-3.5" strokeWidth={2.2} aria-hidden="true" />
+                          <Check className="h-4 w-4" strokeWidth={2.2} aria-hidden="true" />
                         ) : active ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                         ) : (
                           index + 1
                         )}
                       </span>
                       <span
                         className={cn(
-                          "text-[10px] leading-tight",
+                          "text-xs leading-tight",
                           done
                             ? "text-frost-success"
                             : active
@@ -546,8 +573,8 @@ export function P2pPage() {
             </div>
 
             {hostStatus.state === "starting" || hostStatus.state === "stopping" ? (
-              <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-2.5 text-xs text-frost-muted">
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-300" aria-hidden="true" />
+              <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-3 text-xs text-frost-muted">
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-300" aria-hidden="true" />
                 <span>
                   {hostStatus.state === "stopping"
                     ? "Остановка раздачи…"
@@ -559,7 +586,7 @@ export function P2pPage() {
             {hostError ? (
               <div
                 role="alert"
-                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
               >
                 {hostError}
               </div>
@@ -568,14 +595,14 @@ export function P2pPage() {
             {hostStatus.error && hostStatus.state === "error" && hostStatus.error !== hostError ? (
               <div
                 role="alert"
-                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
               >
                 {hostStatus.error}
               </div>
             ) : null}
 
             {hostWarning ? (
-              <div className="flex items-start gap-2.5 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-warning">
+              <div className="flex items-start gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-3 text-xs leading-relaxed text-frost-warning">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
                 <span>{hostWarning}</span>
               </div>
@@ -584,11 +611,11 @@ export function P2pPage() {
             {hostActive ? (
               <div className="space-y-3 rounded-xl border border-sky-400/25 bg-sky-400/[0.05] p-4">
                 <div>
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-frost-muted/70">
+                  <div className="text-xs font-medium text-frost-muted">
                     Код подключения
                   </div>
-                  <div className="mt-1.5 flex items-center justify-between gap-3">
-                    <span className="select-all break-all font-mono text-xs text-sky-200">
+                  <div className="mt-2 flex items-center justify-between gap-3">
+                    <span className="select-all break-all font-mono text-xs text-frost-accent-hover">
                       {hostStatus.code}
                     </span>
                     <Button
@@ -604,11 +631,11 @@ export function P2pPage() {
                   </div>
                 </div>
                 <div className="border-t border-sky-400/15 pt-3">
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-frost-muted/70">
+                  <div className="text-xs font-medium text-frost-muted">
                     Прямая ссылка
                   </div>
-                  <div className="mt-1.5 flex items-center justify-between gap-3">
-                    <span className="select-all break-all font-mono text-[11px] leading-relaxed text-slate-300">
+                  <div className="mt-2 flex items-center justify-between gap-3">
+                    <span className="select-all break-all font-mono text-xs leading-relaxed text-frost-muted">
                       {hostStatus.url}
                     </span>
                     <Button
@@ -631,10 +658,10 @@ export function P2pPage() {
               </div>
             ) : (
               <div className="rounded-xl border border-dashed border-slate-800/80 bg-frost-bg/25 px-4 py-4">
-                <div className="text-[11px] font-medium uppercase tracking-wider text-frost-muted/70">
+                <div className="text-xs font-medium text-frost-muted">
                   Код подключения
                 </div>
-                <div className="mt-1.5 flex items-center justify-between gap-3">
+                <div className="mt-2 flex items-center justify-between gap-3">
                   <span className="font-mono text-xs text-frost-muted">
                     Появится после запуска раздачи
                   </span>
@@ -685,11 +712,11 @@ export function P2pPage() {
             )}
 
             {instances.length === 0 ? (
-              <p className="text-xs leading-relaxed text-frost-muted/80">
+              <p className="text-xs leading-relaxed text-frost-muted">
                 Нет доступных сборок.{" "}
                 <Link
                   to="/instances"
-                  className="font-medium text-sky-300 transition-colors hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                  className="font-medium text-frost-accent transition-colors hover:text-frost-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
                 >
                   Создайте сборку
                 </Link>{" "}
@@ -701,7 +728,7 @@ export function P2pPage() {
                 для раздачи.
               </p>
             ) : (
-              <p className="text-xs leading-relaxed text-frost-muted/80">
+              <p className="text-xs leading-relaxed text-frost-muted">
                 Способ подключения выбирается автоматически. Если прямой доступ недоступен, раздача
                 пойдёт через интернет.
               </p>
@@ -786,7 +813,7 @@ export function P2pPage() {
               </div>
             ) : joinResult ? (
               <div className="space-y-3 rounded-xl border border-frost-success/25 bg-frost-success/[0.05] p-4">
-                <div className="flex items-start gap-2.5">
+                <div className="flex items-start gap-2">
                   <CheckCircle2
                     className="mt-0.5 h-4 w-4 shrink-0 text-frost-success"
                     strokeWidth={1.9}
@@ -800,7 +827,7 @@ export function P2pPage() {
                       {joinResult.createdNew
                         ? "Создана новая сборка"
                         : "Сборка обновлена"}
-                      : «<span className="text-slate-200">{joinResult.instanceName}</span>». Скачано
+                      : «<span className="text-frost-text">{joinResult.instanceName}</span>». Скачано
                       файлов: {joinResult.downloaded} ({formatBytes(joinResult.bytesDownloaded)}), удалено
                       лишних: {joinResult.removed}, без изменений: {joinResult.skipped}.
                     </p>
@@ -808,8 +835,8 @@ export function P2pPage() {
                 </div>
 
                 {launchingGame ? (
-                  <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-2.5 text-xs text-frost-muted">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" aria-hidden="true" />
+                  <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-3 text-xs text-frost-muted">
+                    <Loader2 className="h-4 w-4 animate-spin text-sky-300" aria-hidden="true" />
                     Подготовка файлов и запуск игры…
                   </div>
                 ) : null}
@@ -818,7 +845,7 @@ export function P2pPage() {
                   <div
                     role={launchNotice.tone === "error" ? "alert" : "status"}
                     className={cn(
-                      "space-y-2.5 rounded-xl border px-3.5 py-3 text-xs leading-relaxed",
+                      "space-y-3 rounded-xl border px-4 py-3 text-xs leading-relaxed",
                       launchNotice.tone === "warning"
                         ? "border-frost-warning/25 bg-frost-warning/[0.06] text-frost-warning"
                         : "border-frost-danger/25 bg-frost-danger/[0.06] text-frost-danger",
@@ -833,7 +860,7 @@ export function P2pPage() {
                       {launchNotice.needsAccount ? (
                         <Link
                           to="/accounts"
-                          className="rounded-md font-medium text-sky-300 underline-offset-2 transition-colors hover:text-sky-200 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                          className="rounded-md font-medium text-sky-300 underline-offset-2 transition-colors hover:text-frost-accent-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
                         >
                           Перейти к аккаунтам
                         </Link>
@@ -849,7 +876,7 @@ export function P2pPage() {
                       </Button>
                       <Link
                         to={`/instances/${joinResult.instanceId}?tab=console`}
-                        className="rounded-md font-medium text-sky-300 underline-offset-2 transition-colors hover:text-sky-200 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+                        className="rounded-md font-medium text-sky-300 underline-offset-2 transition-colors hover:text-frost-accent-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
                       >
                         Открыть сборку
                       </Link>
@@ -884,54 +911,54 @@ export function P2pPage() {
                 </div>
 
                 <div className="text-xs leading-relaxed text-frost-muted">
-                  Сборка «<span className="text-slate-200">{preview.profile.name}</span>» · файлов в
+                  Сборка «<span className="text-frost-text">{preview.profile.name}</span>» · файлов в
                   раздаче: {preview.filesTotal} ({formatBytes(preview.filesBytes)}).
                 </div>
 
                 {preview.emptyWarning ? (
-                  <div className="flex items-start gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3 py-2.5 text-xs leading-relaxed text-frost-warning">
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+                  <div className="flex items-start gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3 py-3 text-xs leading-relaxed text-frost-warning">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
                     <span>В раздаче нет файлов — будет создана пустая сборка.</span>
                   </div>
                 ) : null}
 
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  <div className="rounded-lg border border-slate-800/80 bg-frost-bg/40 px-2.5 py-2 text-center">
+                  <div className="rounded-lg border border-slate-800/80 bg-frost-bg/40 px-3 py-2 text-center">
                     <div className="text-sm font-semibold text-frost-text">{preview.downloadFiles}</div>
-                    <div className="text-[10px] text-frost-muted">к загрузке</div>
+                    <div className="text-xs text-frost-muted">к загрузке</div>
                   </div>
-                  <div className="rounded-lg border border-slate-800/80 bg-frost-bg/40 px-2.5 py-2 text-center">
+                  <div className="rounded-lg border border-slate-800/80 bg-frost-bg/40 px-3 py-2 text-center">
                     <div className="text-sm font-semibold text-frost-text">
                       {formatBytes(preview.downloadBytes)}
                     </div>
-                    <div className="text-[10px] text-frost-muted">объём загрузки</div>
+                    <div className="text-xs text-frost-muted">объём загрузки</div>
                   </div>
-                  <div className="rounded-lg border border-slate-800/80 bg-frost-bg/40 px-2.5 py-2 text-center">
+                  <div className="rounded-lg border border-slate-800/80 bg-frost-bg/40 px-3 py-2 text-center">
                     <div className="text-sm font-semibold text-frost-text">{preview.extra.length}</div>
-                    <div className="text-[10px] text-frost-muted">лишних удалить</div>
+                    <div className="text-xs text-frost-muted">лишних удалить</div>
                   </div>
-                  <div className="rounded-lg border border-slate-800/80 bg-frost-bg/40 px-2.5 py-2 text-center">
+                  <div className="rounded-lg border border-slate-800/80 bg-frost-bg/40 px-3 py-2 text-center">
                     <div className="text-sm font-semibold text-frost-text">{preview.skippedFiles}</div>
-                    <div className="text-[10px] text-frost-muted">без изменений</div>
+                    <div className="text-xs text-frost-muted">без изменений</div>
                   </div>
                 </div>
 
                 {downloadList.length > 0 ? (
                   <div>
-                    <div className="text-[11px] font-medium uppercase tracking-wider text-frost-muted/70">
+                    <div className="text-xs font-medium text-frost-muted">
                       {preview.willCreateNew ? "Файлы к загрузке" : "Скачать / обновить"}
                     </div>
-                    <ul className="mt-1.5 max-h-32 space-y-1 overflow-y-auto pr-1 text-[11px] text-frost-muted">
+                    <ul className="mt-2 max-h-32 space-y-1 overflow-y-auto pr-1 text-xs text-frost-muted">
                       {downloadList.slice(0, 12).map((file) => (
                         <li key={file.path} className="flex items-center justify-between gap-2">
-                          <span className="truncate font-mono text-slate-300" title={file.path}>
+                          <span className="truncate font-mono text-frost-muted" title={file.path}>
                             {file.path}
                           </span>
                           <span className="shrink-0">{formatBytes(file.size)}</span>
                         </li>
                       ))}
                       {downloadList.length > 12 ? (
-                        <li className="text-frost-muted/70">… и ещё {downloadList.length - 12}</li>
+                        <li className="text-frost-muted">… и ещё {downloadList.length - 12}</li>
                       ) : null}
                     </ul>
                   </div>
@@ -939,17 +966,17 @@ export function P2pPage() {
 
                 {extraList.length > 0 ? (
                   <div>
-                    <div className="text-[11px] font-medium uppercase tracking-wider text-frost-muted/70">
+                    <div className="text-xs font-medium text-frost-muted">
                       Будут удалены как лишние
                     </div>
-                    <ul className="mt-1.5 max-h-24 space-y-1 overflow-y-auto pr-1 text-[11px] text-frost-muted">
+                    <ul className="mt-2 max-h-24 space-y-1 overflow-y-auto pr-1 text-xs text-frost-muted">
                       {extraList.slice(0, 12).map((path) => (
-                        <li key={path} className="truncate font-mono text-slate-300" title={path}>
+                        <li key={path} className="truncate font-mono text-frost-muted" title={path}>
                           {path}
                         </li>
                       ))}
                       {extraList.length > 12 ? (
-                        <li className="text-frost-muted/70">… и ещё {extraList.length - 12}</li>
+                        <li className="text-frost-muted">… и ещё {extraList.length - 12}</li>
                       ) : null}
                     </ul>
                   </div>
@@ -958,7 +985,7 @@ export function P2pPage() {
             ) : previewError ? (
               <div
                 role="alert"
-                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
               >
                 {previewError}
               </div>
@@ -967,7 +994,7 @@ export function P2pPage() {
                 <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl border border-slate-800/80 bg-frost-card text-sky-300">
                   <Link2 className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
                 </span>
-                <div className="mt-2.5 text-sm font-medium text-frost-text">Превью сборки</div>
+                <div className="mt-2 text-sm font-medium text-frost-text">Превью сборки</div>
                 <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-frost-muted">
                   Здесь появится версия Minecraft, загрузчик, число файлов и список изменений.
                 </p>
@@ -985,13 +1012,13 @@ export function P2pPage() {
             {joinError ? (
               <div
                 role="alert"
-                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+                className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
               >
                 {joinError}
               </div>
             ) : null}
 
-            <div className="flex flex-wrap gap-2.5">
+            <div className="flex flex-wrap gap-2">
               <Button
                 variant="secondary"
                 icon={RefreshCw}
@@ -1028,20 +1055,20 @@ export function P2pPage() {
             ) : null}
 
             {clientStatus.message && !preview && !joinResult && !joining ? (
-              <p className="text-[11px] leading-relaxed text-frost-muted/75">{clientStatus.message}</p>
+              <p className="text-xs leading-relaxed text-frost-muted">{clientStatus.message}</p>
             ) : null}
 
-            <ul className="space-y-2.5 border-t border-slate-800/60 pt-4">
+            <ul className="space-y-3 border-t border-slate-800/60 pt-4">
               {CLIENT_STEPS.map((step, index) => {
                 const Icon = step.icon;
                 return (
                   <li key={step.title} className="flex items-start gap-3">
                     <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-800/80 bg-frost-bg/40 text-frost-muted">
-                      <Icon className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+                      <Icon className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
                     </span>
                     <div className="min-w-0">
-                      <div className="text-[13px] font-medium text-slate-200">
-                        <span className="mr-1.5 font-mono text-[11px] text-frost-muted/70">{index + 1}.</span>
+                      <div className="text-sm font-medium text-frost-text">
+                        <span className="mr-1.5 font-mono text-xs text-frost-muted">{index + 1}.</span>
                         {step.title}
                       </div>
                       <p className="mt-0.5 text-xs leading-relaxed text-frost-muted">{step.description}</p>

@@ -13,9 +13,31 @@ mod state;
 #[cfg(test)]
 mod test_support;
 
+use std::sync::Arc;
+
 use tauri::Manager;
 
+use crate::events::TauriEventSink;
 use crate::state::AppState;
+
+/// Файловый лог `<DATA_DIR>/logs/frostborn.log` (секреты и токены не логируются).
+fn init_logging(logs_dir: &std::path::Path) {
+    use std::fs::OpenOptions;
+    let _ = std::fs::create_dir_all(logs_dir);
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs_dir.join("frostborn.log"))
+    else {
+        return;
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::sync::Mutex::new(file))
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -23,7 +45,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
-            let state = AppState::initialize(app.handle().clone())?;
+            let paths = crate::paths::AppPaths::resolve()?;
+            init_logging(&paths.logs_dir);
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), "Frostborn запущен");
+            let state = AppState::new(paths, Arc::new(TauriEventSink::new(app.handle().clone())))?;
             app.manage(state);
             Ok(())
         })
@@ -102,4 +127,54 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod shell_scope_tests {
+    use regex::Regex;
+
+    fn open_scope_regex() -> Regex {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        let pattern = config["plugins"]["shell"]["open"]
+            .as_str()
+            .expect("plugins.shell.open должен быть regex-строкой")
+            .to_string();
+        Regex::new(&pattern).expect("regex plugins.shell.open компилируется")
+    }
+
+    #[test]
+    fn shell_open_scope_regex_is_anchored_and_restricted() {
+        let regex = open_scope_regex();
+        for allowed in [
+            "https://modrinth.com",
+            "https://modrinth.com/mod/sodium",
+            "https://www.curseforge.com/minecraft",
+            "https://github.com/cloudflare/cloudflared/releases/latest",
+            "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode",
+            "https://ely.by/",
+            "https://www.cloudflare.com/",
+            "C:\\Users\\Player\\.frostborn\\instances\\pack",
+            "D:/Games/Frostborn",
+            "/home/user/.local/share/frostborn",
+        ] {
+            assert!(regex.is_match(allowed), "должно разрешаться: {allowed}");
+        }
+        for denied in [
+            "https://evil.example/x",
+            "https://evil.example/",
+            "https://github.com.evil.example/",
+            "https://modrinth.com.evil.example/mod",
+            "https://microsoft.com@evil.example/",
+            "http://modrinth.com/",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "mailto:user@example.com",
+            "cmd.exe",
+            "relative/path",
+            "https://modrinth.com/mod/ok\nhttps://evil.example",
+        ] {
+            assert!(!regex.is_match(denied), "должно отклоняться: {denied}");
+        }
+    }
 }

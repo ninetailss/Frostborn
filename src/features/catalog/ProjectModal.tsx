@@ -213,7 +213,7 @@ export function ProjectModal({
     } catch (reason) {
       const appError = toAppError(reason);
       if (appError.code === "TASK_CANCELLED") {
-        push({ tone: "info", title: isModpack ? "Установка отменена" : "Установка отменена" });
+        push({ tone: "info", title: "Установка отменена" });
         setError(
           isModpack
             ? "Установка отменена. Новая сборка не создана."
@@ -293,11 +293,11 @@ export function ProjectModal({
       }
     >
       <div className="space-y-4">
-        <div className="flex flex-wrap items-start gap-3.5">
+        <div className="flex flex-wrap items-start gap-3">
           <CatalogIcon iconUrl={iconUrl} title={title} />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge tone={project?.source === "modrinth" ? "success" : "accent"}>{sourceLabel}</Badge>
+              <Badge tone="neutral">{sourceLabel}</Badge>
               <span className="text-xs text-frost-muted">
                 {summary?.author ? `${summary.author} · ` : ""}
                 {formatCompact(summary?.downloads ?? 0)} загрузок
@@ -329,24 +329,31 @@ export function ProjectModal({
 
         {!isModpack ? (
           detailsResource.loading && !details ? (
-            <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-3 text-xs text-frost-muted">
+            <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-3 text-xs text-frost-muted">
               <Loader2 className="h-4 w-4 animate-spin text-sky-300" aria-hidden="true" />
               Загрузка описания проекта…
             </div>
+          ) : detailsResource.error && !details ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.05] px-4 py-3 text-xs text-frost-danger">
+              <span className="min-w-0 flex-1">Не удалось загрузить описание: {detailsResource.error.message}</span>
+              <Button variant="ghost" size="sm" icon={RefreshCw} onClick={detailsResource.reload}>
+                Повторить
+              </Button>
+            </div>
           ) : descriptionText ? (
-            <div className="max-h-36 overflow-y-auto whitespace-pre-line rounded-xl border border-slate-800/80 bg-frost-bg/30 px-3.5 py-3 text-[13px] leading-relaxed text-slate-300">
+            <div className="max-h-36 overflow-y-auto whitespace-pre-line rounded-xl border border-slate-800/80 bg-frost-bg/30 px-4 py-3 text-sm leading-relaxed text-frost-muted">
               {descriptionText}
             </div>
           ) : null
         ) : null}
 
         {isModpack ? (
-          <div className="flex items-start gap-2.5 rounded-xl border border-sky-400/20 bg-sky-400/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-muted">
+          <div className="flex items-start gap-2 rounded-xl border border-sky-400/20 bg-sky-400/[0.06] px-4 py-3 text-xs leading-relaxed text-frost-muted">
             <Layers className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" strokeWidth={1.9} aria-hidden="true" />
             <span>Будет создана новая сборка: загрузчик и файлы установятся автоматически.</span>
           </div>
         ) : !targetInstance ? (
-          <div className="flex items-start gap-2.5 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-warning">
+          <div className="flex items-start gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-3 text-xs leading-relaxed text-frost-warning">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
             <span>
               {hasInstances
@@ -355,14 +362,14 @@ export function ProjectModal({
             </span>
           </div>
         ) : targetInstance.running ? (
-          <div className="flex items-start gap-2.5 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-warning">
+          <div className="flex items-start gap-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-3 text-xs leading-relaxed text-frost-warning">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} aria-hidden="true" />
             <span>Сборка «{targetInstance.name}» запущена. Остановите игру, чтобы устанавливать контент.</span>
           </div>
         ) : (
-          <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-xl border border-slate-800/80 bg-frost-bg/30 px-3.5 py-2.5 text-[11px] text-frost-muted">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-xl border border-slate-800/80 bg-frost-bg/30 px-4 py-3 text-xs text-frost-muted">
             <span>
-              Целевая сборка: <span className="text-slate-300">{targetInstance.name}</span>
+              Целевая сборка: <span className="text-frost-muted">{targetInstance.name}</span>
             </span>
             <span>Minecraft {targetInstance.minecraftVersion}</span>
             <span>
@@ -373,12 +380,12 @@ export function ProjectModal({
         )}
 
         {versionsLoading ? (
-          <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-4 text-xs text-frost-muted">
+          <div className="flex items-center gap-2 rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-4 text-xs text-frost-muted">
             <Loader2 className="h-4 w-4 animate-spin text-sky-300" aria-hidden="true" />
             Загрузка версий…
           </div>
         ) : versionsResource.error ? (
-          <div className="space-y-2.5 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-xs text-frost-danger">
+          <div className="space-y-3 rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-xs text-frost-danger">
             <div className="break-words">
               {versionsResource.error.message}
               {versionsResource.error.details ? ` (${versionsResource.error.details})` : ""}
@@ -409,6 +416,7 @@ export function ProjectModal({
             >
               <Select
                 id="catalog-version-select"
+                name="catalog-version"
                 value={selectedVersionId}
                 onChange={(event) => {
                   setSelectedVersionId(event.target.value);
@@ -426,7 +434,7 @@ export function ProjectModal({
             </Field>
 
             {selectedVersion ? (
-              <div className="rounded-xl border border-slate-800/80 bg-frost-bg/30 px-3.5 py-3">
+              <div className="rounded-xl border border-slate-800/80 bg-frost-bg/30 px-4 py-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-frost-text">
                     Версия {selectedVersion.versionNumber}
@@ -434,11 +442,11 @@ export function ProjectModal({
                       {versionChannelLabel(selectedVersion.versionType)}
                     </span>
                   </span>
-                  <span className="text-[11px] text-frost-muted">
+                  <span className="text-xs text-frost-muted">
                     {formatBytes(selectedVersion.file.size)}
                   </span>
                 </div>
-                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                <div className="mt-2 flex flex-wrap gap-1.5">
                   {selectedVersion.gameVersions.slice(0, 8).map((value) => (
                     <Badge key={`mc-${value}`} tone="neutral">
                       MC {value}
@@ -454,12 +462,12 @@ export function ProjectModal({
                   <>
                     <div
                       className={cn(
-                        "mt-2.5 flex items-start gap-2 text-xs leading-relaxed",
-                        requiredDependencies.length > 0 ? "text-slate-300" : "text-frost-muted",
+                        "mt-2 flex items-start gap-2 text-xs leading-relaxed",
+                        requiredDependencies.length > 0 ? "text-frost-muted" : "text-frost-muted",
                       )}
                     >
                       <CheckCircle2
-                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-frost-success"
+                        className="mt-0.5 h-4 w-4 shrink-0 text-frost-success"
                         strokeWidth={1.9}
                         aria-hidden="true"
                       />
@@ -475,7 +483,7 @@ export function ProjectModal({
                     {targetInstance &&
                     project?.contentType === "mod" &&
                     targetInstance.loader.kind === "vanilla" ? (
-                      <div className="mt-2.5 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-3.5 py-3 text-xs leading-relaxed text-frost-warning">
+                      <div className="mt-2 rounded-xl border border-frost-warning/25 bg-frost-warning/[0.06] px-4 py-3 text-xs leading-relaxed text-frost-warning">
                         Сборка использует Vanilla без модового загрузчика — установленный мод не будет
                         загружен игрой. Выберите Fabric, Quilt, Forge или NeoForge в настройках запуска
                         сборки.
@@ -495,7 +503,7 @@ export function ProjectModal({
         {error ? (
           <div
             role="alert"
-            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-3.5 py-3 text-sm leading-relaxed text-frost-danger"
+            className="rounded-xl border border-frost-danger/25 bg-frost-danger/[0.06] px-4 py-3 text-sm leading-relaxed text-frost-danger"
           >
             {error}
           </div>

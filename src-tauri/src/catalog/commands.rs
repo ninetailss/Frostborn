@@ -98,7 +98,13 @@ async fn cached_icon(state: &AppState, url: &str) -> Option<String> {
     if let Some(parent) = cache_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
-    let _ = tokio::fs::write(&cache_path, data_url.as_bytes()).await;
+    // Атомарная запись: параллельное чтение кэша не увидит частичный data URL.
+    let cache_path_clone = cache_path.clone();
+    let payload = data_url.clone().into_bytes();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::core::storage::write_atomic(&cache_path_clone, &payload, false)
+    })
+    .await;
     Some(data_url)
 }
 

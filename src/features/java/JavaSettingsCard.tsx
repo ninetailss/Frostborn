@@ -59,8 +59,13 @@ export function JavaSettingsCard() {
     setCancelling(false);
     try {
       const runtime = await api.installJavaRuntime(major, id);
-      const list = await api.detectJavaRuntimes();
-      resource.setData(list);
+      // Сбой повторного сканирования не превращает успешную установку в ошибку.
+      try {
+        const list = await api.detectJavaRuntimes();
+        resource.setData(list);
+      } catch {
+        resource.reload();
+      }
       push({
         tone: "success",
         title: `Java ${major} готова`,
@@ -146,43 +151,43 @@ export function JavaSettingsCard() {
             className="px-4 py-3"
           />
         ) : runtimes.length === 0 ? (
-          <div className="rounded-xl border border-slate-800/75 bg-frost-bg/35 px-4 py-3.5 text-xs leading-relaxed text-frost-muted">
+          <div className="rounded-xl border border-slate-800/75 bg-frost-bg/35 px-4 py-4 text-xs leading-relaxed text-frost-muted">
             Java не найдена. Скачайте Temurin 8, 17 или 21 — она появится в списке и будет
             использоваться автоматически для подходящих версий Minecraft.
           </div>
         ) : (
           <div className="overflow-hidden rounded-xl border border-slate-800/80">
-            <div className="flex items-center justify-between border-b border-slate-800/70 bg-frost-sidebar/50 px-3.5 py-2 text-[11px] font-medium uppercase tracking-wider text-frost-muted">
+            <div className="flex items-center justify-between border-b border-slate-800/70 bg-frost-sidebar/50 px-4 py-2 text-xs font-medium text-frost-muted">
               <span>Найденные Java</span>
               <span>{runtimes.length}</span>
             </div>
             <ul className="max-h-64 divide-y divide-slate-800/60 overflow-y-auto">
               {runtimes.map((runtime) => (
-                <li key={runtime.executable} className="flex items-start justify-between gap-3 px-3.5 py-2.5">
+                <li key={runtime.executable} className="flex items-start justify-between gap-3 px-4 py-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
                         className={cn(
-                          "inline-flex rounded-md border px-1.5 py-0.5 font-mono text-[11px] font-medium",
+                          "inline-flex rounded-md border px-1.5 py-0.5 font-mono text-xs font-medium",
                           runtime.source === "local"
                             ? "border-sky-400/20 bg-sky-400/10 text-sky-300"
-                            : "border-slate-700/70 bg-slate-800/40 text-slate-300",
+                            : "border-slate-700/70 bg-slate-800/40 text-frost-muted",
                         )}
                       >
                         Java {runtime.major}
                       </span>
-                      <span className="truncate text-xs text-slate-200">
+                      <span className="truncate text-xs text-frost-text">
                         {runtime.vendor} {runtime.version}
                       </span>
                     </div>
                     <div
-                      className="mt-1 break-all font-mono text-[11px] leading-relaxed text-frost-muted/80"
+                      className="mt-1 break-all font-mono text-xs leading-relaxed text-frost-muted"
                       title={runtime.executable}
                     >
                       {runtime.executable}
                     </div>
                   </div>
-                  <span className="shrink-0 text-[11px] text-frost-muted">
+                  <span className="shrink-0 text-xs text-frost-muted">
                     {runtime.arch} · {sourceLabel(runtime.source)}
                   </span>
                 </li>

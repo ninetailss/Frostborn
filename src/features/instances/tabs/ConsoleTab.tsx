@@ -55,7 +55,7 @@ function mergeLines(previous: LogLine[], incoming: LogLine[]): LogLine[] {
 function levelTextClass(level: string): string {
   switch (level) {
     case "INFO":
-      return "text-slate-200";
+      return "text-frost-text";
     case "WARN":
       return "text-frost-warning";
     case "ERROR":
@@ -68,12 +68,12 @@ function levelTextClass(level: string): string {
 const LogRow = memo(function LogRow({ line }: { line: LogLine }) {
   return (
     <div className="flex gap-2 whitespace-pre-wrap break-words">
-      <span className="w-9 shrink-0 select-none text-right text-[10px] leading-5 text-frost-muted/40">
+      <span className="w-10 shrink-0 select-none text-right text-xs leading-5 tabular-nums text-frost-muted">
         {line.seq}
       </span>
       <span
         className={cn(
-          "w-11 shrink-0 select-none text-[10px] font-semibold leading-5",
+          "w-12 shrink-0 select-none text-xs font-semibold leading-5",
           levelTextClass(line.level),
         )}
       >
@@ -97,7 +97,10 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
 
   useEffect(() => {
     if (!resource.data) return;
-    setLines(resource.data.lines);
+    const historyLines = resource.data.lines;
+    // История не должна затирать live-строки, пришедшие по событию до/во время reload:
+    // история перезаписывает совпавшие seq, а более свежие live-строки сохраняются.
+    setLines((previous) => mergeLines(previous, historyLines));
     setSession(resource.data.session);
   }, [resource.data]);
 
@@ -179,11 +182,14 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
     [filtered],
   );
 
+  // Зависим от seq последней строки, а не только от длины: после лимита в 500 строк длина
+  // перестаёт расти, но новые строки продолжают поступать.
+  const lastVisibleSeq = visibleLines.length > 0 ? visibleLines[visibleLines.length - 1].seq : 0;
   useEffect(() => {
     if (autoScroll && logRef.current) {
       logRef.current.scrollTop = logRef.current.scrollHeight;
     }
-  }, [visibleLines.length, autoScroll]);
+  }, [lastVisibleSeq, autoScroll]);
 
   const copyLines = async () => {
     if (filtered.length === 0) return;
@@ -232,7 +238,7 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
           action={statusPill}
         />
 
-        <div className="mt-5 flex flex-wrap items-center gap-2.5">
+        <div className="mt-5 flex flex-wrap items-center gap-2">
           <div
             role="group"
             aria-label="Фильтр по уровню логов"
@@ -247,7 +253,7 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
                   aria-pressed={active}
                   onClick={() => setLevel(item.value)}
                   className={cn(
-                    "rounded-lg border px-2.5 py-1.5 font-mono text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70",
+                    "rounded-lg border px-3 py-1.5 font-mono text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70",
                     active
                       ? "border-sky-400/20 bg-sky-400/10 text-sky-300"
                       : "border-transparent text-frost-muted hover:text-frost-text",
@@ -268,9 +274,12 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Поиск по строкам лога"
+              placeholder="Поиск по строкам лога…"
               className="h-9 pl-9 text-xs"
               aria-label="Поиск по строкам лога"
+              name="console-search"
+              autoComplete="off"
+              spellCheck={false}
             />
           </div>
 
@@ -281,13 +290,13 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
               onClick={() => setAutoScroll((value) => !value)}
               title="Автоматически прокручивать консоль к новым строкам"
               className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70",
+                "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70",
                 autoScroll
                   ? "border-sky-400/20 bg-sky-400/10 text-sky-300"
                   : "border-slate-800/80 bg-frost-bg/40 text-frost-muted hover:text-frost-text",
               )}
             >
-              <ArrowDown className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+              <ArrowDown className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
               Автопрокрутка
             </button>
             <Button
@@ -327,13 +336,13 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
         ) : (
           <div
             ref={logRef}
-            className="mt-4 h-[420px] overflow-y-auto rounded-xl border border-slate-800/80 bg-frost-bg/80 p-3.5 font-mono text-[12px] leading-relaxed"
+            className="mt-4 h-[420px] overflow-y-auto rounded-xl border border-slate-800/80 bg-frost-bg/80 p-4 font-mono text-xs leading-relaxed"
             role="log"
             aria-live="off"
             aria-label="Лог игры"
           >
             {truncated ? (
-              <div className="mb-2 rounded-lg border border-slate-800/70 bg-frost-bg/50 px-2.5 py-1.5 font-sans text-[11px] text-frost-muted">
+              <div className="mb-2 rounded-lg border border-slate-800/70 bg-frost-bg/50 px-3 py-1.5 font-sans text-xs text-frost-muted">
                 Показаны последние {visibleLines.length} строк из {filtered.length}.
               </div>
             ) : null}
@@ -343,7 +352,7 @@ export function ConsoleTab({ instance }: { instance: InstanceDetail }) {
           </div>
         )}
 
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-frost-muted/70">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-frost-muted">
           <span>Строк: {lines.length}</span>
           <span>
             {filtered.length > 0
@@ -382,19 +391,19 @@ export function CrashAnalysisCard({ analysis }: { analysis: CrashAnalysis }) {
         <div className="space-y-4">
           {analysis.culpritMods.length > 0 ? (
             <div>
-              <h3 className="text-xs font-medium uppercase tracking-wider text-frost-muted">
+              <h3 className="text-xs font-medium text-frost-muted">
                 Подозреваемые моды
               </h3>
               <ul className="mt-2 space-y-2">
                 {analysis.culpritMods.map((mod) => (
                   <li
                     key={`${mod.name}-${mod.fileName ?? ""}`}
-                    className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-3.5 py-2.5"
+                    className="rounded-xl border border-slate-800/80 bg-frost-bg/35 px-4 py-3"
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-medium text-frost-text">{mod.name}</span>
                       {mod.fileName ? (
-                        <span className="font-mono text-[11px] text-frost-muted">{mod.fileName}</span>
+                        <span className="font-mono text-xs text-frost-muted">{mod.fileName}</span>
                       ) : null}
                     </div>
                     <p className="mt-0.5 text-xs leading-relaxed text-frost-muted">{mod.reason}</p>
@@ -405,17 +414,17 @@ export function CrashAnalysisCard({ analysis }: { analysis: CrashAnalysis }) {
           ) : null}
 
           <div>
-            <h3 className="text-xs font-medium uppercase tracking-wider text-frost-muted">
+            <h3 className="text-xs font-medium text-frost-muted">
               Рекомендации
             </h3>
-            <ul className="mt-2 list-inside list-disc space-y-1.5 text-[13px] leading-relaxed text-slate-200">
+            <ul className="mt-2 list-inside list-disc space-y-2 text-sm leading-relaxed text-frost-text">
               {analysis.recommendations.map((item, index) => (
                 <li key={index}>{item}</li>
               ))}
             </ul>
           </div>
 
-          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-frost-muted/70">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-frost-muted">
             {analysis.reportPath ? (
               <span className="break-all" title={analysis.reportPath}>
                 crash-report: <span className="font-mono">{analysis.reportPath}</span>
@@ -431,10 +440,10 @@ export function CrashAnalysisCard({ analysis }: { analysis: CrashAnalysis }) {
         </div>
 
         <div>
-          <h3 className="text-xs font-medium uppercase tracking-wider text-frost-muted">
+          <h3 className="text-xs font-medium text-frost-muted">
             Фрагменты отчёта
           </h3>
-          <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-slate-800/80 bg-frost-bg/60 p-3.5 font-mono text-[11px] leading-relaxed text-frost-muted">
+          <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-slate-800/80 bg-frost-bg/60 p-4 font-mono text-xs leading-relaxed text-frost-muted">
             {analysis.evidence.length > 0 ? analysis.evidence.join("\n") : "Нет доступных фрагментов."}
           </pre>
         </div>

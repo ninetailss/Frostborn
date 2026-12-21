@@ -3,8 +3,19 @@ import { useEffect, useState } from "react";
 import { cn, monogram } from "../../lib/format";
 import { api } from "../../lib/ipc";
 
-const iconCache = new Map<string, string | null>();
+const ICON_CACHE_LIMIT = 300;
+const iconCache = new Map<string, string>();
 const pendingIconLoads = new Map<string, Promise<string | null>>();
+
+function cacheIcon(url: string, dataUrl: string): void {
+  // Простой LRU-порядок: Map хранит порядок вставки, переставляем использованный ключ в конец.
+  if (iconCache.has(url)) iconCache.delete(url);
+  iconCache.set(url, dataUrl);
+  if (iconCache.size > ICON_CACHE_LIMIT) {
+    const oldest = iconCache.keys().next().value;
+    if (oldest !== undefined) iconCache.delete(oldest);
+  }
+}
 
 function loadIcon(url: string): Promise<string | null> {
   const cached = iconCache.get(url);
@@ -14,12 +25,15 @@ function loadIcon(url: string): Promise<string | null> {
   const request = api
     .catalogGetIcon(url)
     .then((value) => {
-      iconCache.set(url, value);
       pendingIconLoads.delete(url);
-      return value;
+      // Ошибки/пустые ответы не кэшируем навсегда: при следующем показе иконка запросится снова.
+      if (value) {
+        cacheIcon(url, value);
+        return value;
+      }
+      return null;
     })
     .catch(() => {
-      iconCache.set(url, null);
       pendingIconLoads.delete(url);
       return null;
     });
@@ -65,7 +79,7 @@ export function CatalogIcon({
     <div
       className={cn(
         "flex shrink-0 items-center justify-center overflow-hidden border border-slate-800/80 bg-frost-bg/50 font-semibold text-sky-300",
-        size === "sm" ? "h-10 w-10 rounded-xl text-sm" : "h-12 w-12 rounded-2xl text-base",
+        size === "sm" ? "h-10 w-10 rounded-lg text-sm" : "h-12 w-12 rounded-xl text-base",
       )}
       aria-hidden="true"
     >

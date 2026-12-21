@@ -571,7 +571,11 @@ pub async fn preview_import(path: String) -> Result<ImportPreviewDto, AppError> 
     Ok(detected)
 }
 
-fn copy_allowed_sync(source_root: &Path, target_game_dir: &Path) -> Result<(u64, u64, Vec<String>), AppError> {
+fn copy_allowed_sync(
+    source_root: &Path,
+    target_game_dir: &Path,
+    token: &tokio_util::sync::CancellationToken,
+) -> Result<(u64, u64, Vec<String>), AppError> {
     fs::create_dir_all(target_game_dir).map_err(|err| {
         AppError::storage_io("Не удалось создать каталог новой сборки.", Some(err.to_string()))
     })?;
@@ -579,12 +583,15 @@ fn copy_allowed_sync(source_root: &Path, target_game_dir: &Path) -> Result<(u64,
     let mut bytes_copied = 0u64;
     let mut warnings = Vec::new();
     for (key, _) in USER_CONTENT_DIRS {
+        if token.is_cancelled() {
+            return Err(AppError::coded("TASK_CANCELLED", "Операция отменена."));
+        }
         let source = source_root.join(key);
         if !source.is_dir() {
             continue;
         }
         let target = target_game_dir.join(key);
-        copy_dir_recursive(&source, &target, source_root, &mut files_copied, &mut bytes_copied, &mut warnings)?;
+        copy_dir_recursive(&source, &target, source_root, &mut files_copied, &mut bytes_copied, &mut warnings, token)?;
     }
     for file_name in ["options.txt", "servers.dat"] {
         let source = source_root.join(file_name);
@@ -609,6 +616,7 @@ fn copy_allowed_sync(source_root: &Path, target_game_dir: &Path) -> Result<(u64,
     Ok((files_copied, bytes_copied, dedupe_warnings(warnings)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_dir_recursive(
     source_dir: &Path,
     target_dir: &Path,
@@ -616,6 +624,7 @@ fn copy_dir_recursive(
     files_copied: &mut u64,
     bytes_copied: &mut u64,
     warnings: &mut Vec<String>,
+    token: &tokio_util::sync::CancellationToken,
 ) -> Result<(), AppError> {
     fs::create_dir_all(target_dir).map_err(|err| {
         AppError::storage_io("Не удалось создать каталог импортируемой сборки.", Some(err.to_string()))
@@ -627,6 +636,9 @@ fn copy_dir_recursive(
         )
     })?;
     for entry in entries {
+        if token.is_cancelled() {
+            return Err(AppError::coded("TASK_CANCELLED", "Операция отменена."));
+        }
         let entry = entry.map_err(|err| {
             AppError::storage_io("Ошибка чтения каталога импортируемой сборки.", Some(err.to_string()))
         })?;
@@ -651,6 +663,7 @@ fn copy_dir_recursive(
                 files_copied,
                 bytes_copied,
                 warnings,
+                token,
             )?;
         } else if file_type.is_file() {
             fs::copy(&source_path, &target_path).map_err(|err| {
@@ -728,7 +741,8 @@ pub async fn import_instance(
             }
         }
         reporter.set_stage("preparing", Some("Создание сборки и установка загрузчика…"));
-        let created = instances::create_instance(
+        // Установка загрузчика идёт в рамках общей задачи импорта: отмена и прогресс — общие.
+        let created = instances::create_instance_with_reporter(
             state,
             CreateInstanceInput {
                 name: name.clone(),
@@ -737,6 +751,7 @@ pub async fn import_instance(
                 loader_version,
                 task_id: None,
             },
+            &reporter,
         )
         .await?;
         let instance_id = created.instance.id.clone();
@@ -748,8 +763,9 @@ pub async fn import_instance(
             reporter.set_stage("copying", Some("Копирование пользовательского контента…"));
             let source_root = detected.content_root.clone();
             let target_game_dir = game_dir.clone();
+            let copy_token = reporter.token().clone();
             let (files_copied, bytes_copied, copy_warnings) = tokio::task::spawn_blocking(move || {
-                copy_allowed_sync(&source_root, &target_game_dir)
+                copy_allowed_sync(&source_root, &target_game_dir, &copy_token)
             })
             .await
             .map_err(|err| AppError::internal(format!("Ошибка копирования контента: {err}")))??;
@@ -799,7 +815,7 @@ pub async fn import_instance(
 
             // «Мои привычки» применяются после контента, если включено apply_on_import.
             reporter.set_stage("habits", Some("Применение «Моих привычек»…"));
-            habits::apply_for_new_game_dir(state, &game_dir, HabitTrigger::Import)?;
+            habits::apply_for_new_game_dir(state, &game_dir, HabitTrigger::Import).await?;
             Ok(())
         }
         .await;

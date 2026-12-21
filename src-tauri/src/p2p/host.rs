@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::future::Future;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -10,12 +13,15 @@ use axum::extract::{Path as AxumPath, State as AxumState};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::Listener;
 use axum::{Json, Router};
 use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 use sha1::Digest;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::instances::{self, Instance, LoaderKind};
@@ -219,7 +225,8 @@ impl P2pHub {
                 tunnel.force_kill_sync();
             }
             if let Some(mapping) = host.upnp {
-                upnp::remove_mapping_sync(mapping);
+                // Сетевой I/O не блокирует закрытие окна: маппинг снимется в фоне (или истечёт по lease).
+                std::thread::spawn(move || upnp::remove_mapping_sync(mapping));
             }
             if let Some(join) = host.server_join {
                 join.abort();
@@ -260,6 +267,18 @@ fn invalid_manifest(message: impl Into<String>) -> AppError {
 
 fn is_sha1_hex(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) && value == value.to_ascii_lowercase()
+}
+
+/// Сравнение токена за постоянное время (длина токена не секрет, содержимое — секрет).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Проверяет структуру и безопасность манифеста, полученного от хоста.
@@ -310,6 +329,8 @@ pub fn validate_manifest(manifest: &P2pManifest) -> Result<(), AppError> {
         return Err(invalid_manifest("Манифест содержит слишком много файлов."));
     }
     let mut seen = HashSet::new();
+    // Регистронезависимый набор: на Windows/macOS `mods/A.jar` и `mods/a.jar` — один и тот же файл.
+    let mut seen_casefold: HashSet<String> = HashSet::new();
     let mut total = 0u64;
     for file in &manifest.files {
         if file.path.len() > 1024 || file.path.contains('\\') {
@@ -339,6 +360,12 @@ pub fn validate_manifest(manifest: &P2pManifest) -> Result<(), AppError> {
         if !seen.insert(file.path.as_str()) {
             return Err(invalid_manifest(format!(
                 "Манифест содержит повторяющийся путь: {}.",
+                file.path
+            )));
+        }
+        if !seen_casefold.insert(file.path.to_lowercase()) {
+            return Err(invalid_manifest(format!(
+                "Манифест содержит пути, различающиеся только регистром (конфликт на Windows/macOS): {}.",
                 file.path
             )));
         }
@@ -458,7 +485,10 @@ fn build_manifest_sync(
                 kind: instance.loader.kind,
                 version: instance.loader.version.clone(),
             },
-            suggested_java_major: crate::java::required_java_major(&instance.minecraft_version),
+            suggested_java_major: crate::java::required_java_major_for_loader(
+                &instance.minecraft_version,
+                instance.loader.kind,
+            ),
         },
         directories: MANAGED_DIRS.iter().map(|dir| dir.to_string()).collect(),
         files,
@@ -483,7 +513,6 @@ async fn health_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
         "app": "Frostborn",
-        "version": env!("CARGO_PKG_VERSION"),
     }))
 }
 
@@ -491,7 +520,7 @@ async fn manifest_handler(
     AxumState(state): AxumState<Arc<HostServeState>>,
     AxumPath(token): AxumPath<String>,
 ) -> Response {
-    if token != state.token {
+    if !constant_time_eq(token.as_bytes(), state.token.as_bytes()) {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     }
     let mut response = Response::new(Body::from((*state.manifest_json).clone()));
@@ -506,7 +535,7 @@ async fn file_handler(
     AxumState(state): AxumState<Arc<HostServeState>>,
     AxumPath((token, path)): AxumPath<(String, String)>,
 ) -> Response {
-    if token != state.token {
+    if !constant_time_eq(token.as_bytes(), state.token.as_bytes()) {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     }
     let lookup_path = path.trim_start_matches('/');
@@ -567,13 +596,195 @@ impl LocalServer {
     }
 }
 
+/// Таймауты локального P2P HTTP-сервера (защита от slowloris и «зависших» читателей).
+#[derive(Debug, Clone, Copy)]
+struct ServerTimeouts {
+    /// Общее время на чтение заголовков одного HTTP-запроса.
+    header_read: Duration,
+    /// Время ожидания прогресса записи ответа (клиент перестал читать).
+    write_idle: Duration,
+}
+
+impl Default for ServerTimeouts {
+    fn default() -> Self {
+        Self {
+            header_read: Duration::from_secs(15),
+            write_idle: Duration::from_secs(60),
+        }
+    }
+}
+
+const MAX_HEADER_SCAN_BYTES: usize = 32 * 1024;
+const IDLE_WRITE_TIMER: Duration = Duration::from_secs(86_400);
+
+/// TCP-поток с дедлайном на чтение заголовков запроса: соединение, которое медленно шлёт
+/// заголовки (или молчит), закрывается по таймауту. Сервер отдаёт каждый ответ с
+/// `Connection: close`, поэтому дедлайн действует на каждый запрос, а не только на первый.
+struct HeaderTimeoutStream {
+    inner: TcpStream,
+    timeouts: ServerTimeouts,
+    headers_done: bool,
+    scan: Vec<u8>,
+    read_deadline: Pin<Box<Sleep>>,
+    write_deadline: Pin<Box<Sleep>>,
+    write_waiting: bool,
+}
+
+impl HeaderTimeoutStream {
+    fn new(inner: TcpStream, timeouts: ServerTimeouts) -> Self {
+        let deadline = Instant::now() + timeouts.header_read;
+        Self {
+            inner,
+            timeouts,
+            headers_done: false,
+            scan: Vec::with_capacity(1024),
+            read_deadline: Box::pin(tokio::time::sleep_until(deadline)),
+            write_deadline: Box::pin(tokio::time::sleep_until(Instant::now() + IDLE_WRITE_TIMER)),
+            write_waiting: false,
+        }
+    }
+
+    fn arm_write_deadline(&mut self, cx: &mut Context<'_>) {
+        let deadline = Instant::now() + self.timeouts.write_idle;
+        self.write_deadline.as_mut().reset(deadline);
+        let _ = self.write_deadline.as_mut().poll(cx);
+    }
+}
+
+impl AsyncRead for HeaderTimeoutStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.headers_done && this.read_deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "превышен таймаут чтения заголовков HTTP-запроса",
+            )));
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if !this.headers_done {
+                    let new_bytes = &buf.filled()[before..];
+                    if !new_bytes.is_empty() {
+                        this.scan.extend_from_slice(new_bytes);
+                        if this.scan.windows(4).any(|window| window == b"\r\n\r\n") {
+                            this.headers_done = true;
+                            this.scan = Vec::new();
+                        } else if this.scan.len() > MAX_HEADER_SCAN_BYTES {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "заголовки HTTP-запроса превысили допустимый размер",
+                            )));
+                        }
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl AsyncWrite for HeaderTimeoutStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Pending => {
+                if !this.write_waiting {
+                    this.write_waiting = true;
+                    this.arm_write_deadline(cx);
+                }
+                if this.write_deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "превышен таймаут записи HTTP-ответа",
+                    )));
+                }
+                Poll::Pending
+            }
+            Poll::Ready(result) => {
+                this.write_waiting = false;
+                Poll::Ready(result)
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.write_waiting = false;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.write_waiting = false;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+/// Слушатель для `axum::serve`, оборачивающий каждый принятый поток таймаутами.
+struct GuardedListener {
+    inner: TcpListener,
+    timeouts: ServerTimeouts,
+}
+
+impl Listener for GuardedListener {
+    type Io = HeaderTimeoutStream;
+    type Addr = std::net::SocketAddr;
+
+    fn accept(&mut self) -> impl Future<Output = (Self::Io, Self::Addr)> + Send {
+        async move {
+            loop {
+                match self.inner.accept().await {
+                    Ok((stream, addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        return (HeaderTimeoutStream::new(stream, self.timeouts), addr);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "Ошибка accept локального P2P-сервера");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
 pub async fn start_local_server(
     manifest: &P2pManifest,
     token: String,
     file_map: HashMap<String, PathBuf>,
 ) -> Result<LocalServer, AppError> {
+    start_local_server_with_timeouts(manifest, token, file_map, ServerTimeouts::default()).await
+}
+
+async fn start_local_server_with_timeouts(
+    manifest: &P2pManifest,
+    token: String,
+    file_map: HashMap<String, PathBuf>,
+    timeouts: ServerTimeouts,
+) -> Result<LocalServer, AppError> {
     let manifest_json = serde_json::to_vec(manifest)
         .map_err(|err| AppError::internal(format!("Не удалось сериализовать манифест P2P: {err}")))?;
+    // Клиент отклоняет манифесты больше 5 МиБ — не начинаем раздачу, которую никто не сможет получить.
+    if manifest_json.len() as u64 > 5 * 1024 * 1024 {
+        return Err(AppError::coded(
+            "P2P_INVALID_MANIFEST",
+            "Манифест раздачи превышает допустимый размер 5 МиБ. Уменьшите количество файлов в сборке.",
+        ));
+    }
     let files: HashMap<String, HostFileEntry> = manifest
         .files
         .iter()
@@ -605,8 +816,13 @@ pub async fn start_local_server(
         .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
+        ))
+        // Одно соединение — один запрос: таймаут чтения заголовков действует на каждый запрос.
+        .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            header::CONNECTION,
+            HeaderValue::from_static("close"),
         ));
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.map_err(|err| {
+    let listener = TcpListener::bind("0.0.0.0:0").await.map_err(|err| {
         AppError::coded_details(
             "P2P_TUNNEL_FAILED",
             "Не удалось открыть локальный порт для P2P-сервера.",
@@ -619,8 +835,12 @@ pub async fn start_local_server(
         .port();
     let shutdown = CancellationToken::new();
     let shutdown_clone = shutdown.clone();
+    let guarded = GuardedListener {
+        inner: listener,
+        timeouts,
+    };
     let join = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
+        let _ = axum::serve(guarded, app)
             .with_graceful_shutdown(shutdown_clone.cancelled_owned())
             .await;
     });
@@ -822,9 +1042,7 @@ pub async fn p2p_start_host(state: &AppState, instance_id: &str) -> Result<P2pHo
                     Err(err) => {
                         if let Some((shutdown, join)) = pending_server.take() {
                             shutdown.cancel();
-                            if let Some(join) = join {
-                                let _ = tokio::time::timeout(Duration::from_secs(3), join).await;
-                            }
+                            stop_server_task(join).await;
                         }
                         if let Some(mapping) = upnp_mapping.take() {
                             upnp::remove_mapping(mapping).await;
@@ -845,9 +1063,7 @@ pub async fn p2p_start_host(state: &AppState, instance_id: &str) -> Result<P2pHo
                 Err(err) => {
                     if let Some((shutdown, join)) = pending_server.take() {
                         shutdown.cancel();
-                        if let Some(join) = join {
-                            let _ = tokio::time::timeout(Duration::from_secs(3), join).await;
-                        }
+                        stop_server_task(join).await;
                     }
                     if let Some(process) = tunnel_process.take() {
                         process.stop().await;
@@ -882,12 +1098,22 @@ pub async fn p2p_start_host(state: &AppState, instance_id: &str) -> Result<P2pHo
             let renew_task = if let Some(mapping) = &upnp_mapping {
                 let renewal = mapping.clone();
                 let cancel = server_shutdown.clone();
+                let hub_for_renew = state.p2p_hub.clone();
                 Some(tokio::spawn(async move {
                     loop {
                         tokio::select! {
                             _ = cancel.cancelled() => break,
                             _ = tokio::time::sleep(Duration::from_secs(1800)) => {
-                                let _ = upnp::renew_mapping(&renewal).await;
+                                if let Err(err) = upnp::renew_mapping(&renewal).await {
+                                    tracing::warn!(error = %err, "Не удалось продлить UPnP-маппинг");
+                                    hub_for_renew.update_host_status(|current| {
+                                        if current.channel.as_deref() == Some("upnp") && current.warning.is_none() {
+                                            current.warning = Some(
+                                                "Не удалось продлить UPnP-маппинг — прямое подключение может стать недоступно.".to_string(),
+                                            );
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -914,6 +1140,12 @@ pub async fn p2p_start_host(state: &AppState, instance_id: &str) -> Result<P2pHo
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 *guard_host = Some(active);
             }
+            tracing::info!(
+                instance_id = %instance.id,
+                channel = ?channel,
+                files = files_count,
+                "P2P-раздача запущена"
+            );
             state.p2p_hub.set_host_status(final_status.clone());
             emit_p2p_status(
                 &state.events,
@@ -946,6 +1178,7 @@ pub async fn p2p_start_host(state: &AppState, instance_id: &str) -> Result<P2pHo
     .await;
 
     if let Err(err) = &result {
+        tracing::warn!(code = err.code(), error = %err, "Не удалось запустить P2P-раздачу");
         let current = state.p2p_hub.host_status();
         reset_failed_status(
             &state.p2p_hub,
@@ -966,6 +1199,18 @@ pub async fn p2p_start_host(state: &AppState, instance_id: &str) -> Result<P2pHo
         );
     }
     result
+}
+
+/// Дожидается остановки локального сервера, а при таймауте принудительно прерывает задачу
+/// (иначе `JoinHandle` отсоединяется и сервер продолжает отдавать файлы со старым токеном).
+async fn stop_server_task(join: Option<tokio::task::JoinHandle<()>>) {
+    let Some(mut join) = join else {
+        return;
+    };
+    if tokio::time::timeout(Duration::from_secs(3), &mut join).await.is_err() {
+        join.abort();
+        let _ = join.await;
+    }
 }
 
 pub async fn p2p_stop_host(state: &AppState) -> Result<P2pHostStatusDto, AppError> {
@@ -1017,10 +1262,9 @@ pub async fn p2p_stop_host(state: &AppState) -> Result<P2pHostStatusDto, AppErro
         upnp::remove_mapping(mapping).await;
     }
     server_shutdown.cancel();
-    if let Some(join) = server_join {
-        let _ = tokio::time::timeout(Duration::from_secs(3), join).await;
-    }
+    stop_server_task(server_join).await;
     drop(_instance_guard);
+    tracing::info!("P2P-раздача остановлена");
 
     let idle = P2pHostStatusDto::default();
     state.p2p_hub.set_host_status(idle.clone());
@@ -1121,6 +1365,65 @@ mod tests {
             validate_manifest(&duplicated).unwrap_err().code(),
             "P2P_INVALID_MANIFEST"
         );
+        // Пути, различающиеся только регистром, конфликтуют на Windows/macOS.
+        let case_duplicated = sample_manifest(vec![
+            P2pFileEntry { path: "mods/Test.jar".into(), size: 1, sha1: sha.clone() },
+            P2pFileEntry { path: "mods/test.jar".into(), size: 1, sha1: sha },
+        ]);
+        assert_eq!(
+            validate_manifest(&case_duplicated).unwrap_err().code(),
+            "P2P_INVALID_MANIFEST"
+        );
+    }
+
+    #[tokio::test]
+    async fn closes_slow_header_connection_and_sets_connection_close() {
+        let manifest = sample_manifest(vec![]);
+        let server = start_local_server_with_timeouts(
+            &manifest,
+            "0123456789abcdef0123456789abcdef".to_string(),
+            HashMap::new(),
+            ServerTimeouts {
+                header_read: Duration::from_millis(300),
+                write_idle: Duration::from_secs(5),
+            },
+        )
+        .await
+        .expect("server");
+        use tokio::io::AsyncWriteExt;
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port))
+            .await
+            .expect("connect");
+        // Медленный клиент: прислал часть заголовков и молчит (классический slowloris).
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .expect("partial headers");
+        let mut buf = [0u8; 64];
+        let read_result = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .expect("сервер обязан закрыть соединение по таймауту заголовков");
+        match read_result {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("неожиданные данные от сервера: {n} байт"),
+        }
+
+        // Обычный запрос после этого обслуживается, ответ помечен Connection: close.
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("http://127.0.0.1:{}/health", server.port))
+            .send()
+            .await
+            .expect("health");
+        assert!(response.status().is_success());
+        assert_eq!(
+            response
+                .headers()
+                .get(reqwest::header::CONNECTION)
+                .and_then(|value| value.to_str().ok()),
+            Some("close")
+        );
+        server.stop().await;
     }
 
     #[tokio::test]
